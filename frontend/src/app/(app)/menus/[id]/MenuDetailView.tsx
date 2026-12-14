@@ -13,15 +13,19 @@ import {
   SearchInput,
   Table,
   TableEmpty,
+  QueryError,
   TBody,
   TD,
   TH,
   THead,
   TR,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { menusService } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
+import { ApiError } from '@/lib/api/client'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { formatMoney, formatPercent } from '@/lib/utils/format'
 import { aboveTarget, percentOf } from '@/lib/utils/money'
@@ -34,7 +38,7 @@ export default function MenuDetailView({ id }: { id: string }) {
   const { can } = useCurrentUser()
   const manage = can('manager')
 
-  const { data: menu, isLoading, isError } = useQuery(queries.menu(id))
+  const { data: menu, isLoading, isError, error, refetch } = useQuery(queries.menu(id))
   const { data: allItems = [] } = useQuery({
     ...queries.menuAvailableItems(id),
     enabled: manage,
@@ -43,6 +47,7 @@ export default function MenuDetailView({ id }: { id: string }) {
   const [adding, setAdding] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [q, setQ] = useState('')
+  const unsaved = useUnsaved(adding, picked)
 
   const itemsChange = useMutation({
     mutationFn: ({ menuItemIds }: { menuItemIds: string[]; message: string }) =>
@@ -54,6 +59,9 @@ export default function MenuDetailView({ id }: { id: string }) {
     onError: (e) => toast('danger', serverMessage(e)),
   })
 
+  if (isError && !(error instanceof ApiError && error.status === 404)) {
+    return <QueryError title="The menu could not be loaded." error={error} onRetry={refetch} />
+  }
   if (isError) {
     return (
       <p className="text-sm text-text-muted">
@@ -217,12 +225,11 @@ export default function MenuDetailView({ id }: { id: string }) {
       <Modal
         open={adding}
         onClose={() => setAdding(false)}
+        dirty={unsaved}
         title={`Add dishes to ${menu.name}`}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setAdding(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setAdding(false)} />
             <Button onClick={addPicked} disabled={itemsChange.isPending || picked.length === 0}>
               Add {picked.length > 0 ? picked.length : ''} to menu
             </Button>

@@ -36,6 +36,9 @@ export const ingredientsService = {
 
 export const unitsService = {
   list: (): Promise<UnitDescriptor[]> => api.get<UnitDescriptor[]>('/api/units'),
+  create: (name: string): Promise<UnitDescriptor> =>
+    api.post<UnitDescriptor>('/api/units', { name }),
+  remove: (id: string): Promise<unknown> => api.delete(`/api/units/${id}`),
 }
 
 export const unitConversionsService = {
@@ -60,13 +63,24 @@ export const categoriesService = {
 }
 
 export const inventoryService = {
-  list: (): Promise<Ingredient[]> => api.get<Ingredient[]>('/api/inventory'),
+  list: (at?: string): Promise<Ingredient[]> =>
+    api.get<Ingredient[]>(`/api/inventory${searchOf({ at })}`),
   transactions: (
-    params: PageParams & { from?: string; to?: string; type?: TransactionKind } = {}
+    params: PageParams & {
+      from?: string
+      to?: string
+      type?: TransactionKind
+      ingredientId?: string
+    } = {}
   ): Promise<Page<InventoryTransaction>> =>
     api.get<Page<InventoryTransaction>>(`/api/inventory/transactions${searchOf(params)}`),
-  transactionsSummary: (period?: { from?: string; to?: string }): Promise<TransactionsSummary> =>
-    api.get<TransactionsSummary>(`/api/inventory/transactions/summary${periodQuery(period)}`),
+  transactionsSummary: (
+    period?: { from?: string; to?: string },
+    ingredientId?: string
+  ): Promise<TransactionsSummary> =>
+    api.get<TransactionsSummary>(
+      `/api/inventory/transactions/summary${searchOf({ from: period?.from, to: period?.to, ingredientId })}`
+    ),
   usage: (period?: { from?: string; to?: string }): Promise<UsageRow[]> =>
     api.get<UsageRow[]>(`/api/reports/usage${periodQuery(period)}`),
   priceTrends: (): Promise<PriceTrendRow[]> =>

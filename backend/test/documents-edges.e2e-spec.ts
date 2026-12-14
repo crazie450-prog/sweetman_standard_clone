@@ -30,25 +30,25 @@ describe('A document refused at the edges says why (e2e)', () => {
     owner = (res.headers['set-cookie'] as unknown as string[])
       .map((c) => c.split(';')[0])
       .join('; ')
-    const org = await prisma.client.organization.findFirstOrThrow({
+    const org = await prisma.system.organization.findFirstOrThrow({
       where: { slug: 'golden-fork' },
     })
     organizationId = org.id
     locationId = (
-      await prisma.client.location.findFirstOrThrow({
+      await prisma.system.location.findFirstOrThrow({
         where: { organizationId, name: 'Golden Fork — Downtown' },
       })
     ).id
   })
 
   afterAll(async () => {
-    await prisma.client.document.deleteMany({ where: { id: { in: made } } })
+    await prisma.system.document.deleteMany({ where: { id: { in: made } } })
     await app.close()
   })
 
   const document = async (status: 'queued' | 'requires_review', type = 'invoice' as const) => {
     const stamp = `${Date.now()}-${made.length}`
-    const doc = await prisma.client.document.create({
+    const doc = await prisma.system.document.create({
       data: {
         organizationId,
         locationId,
@@ -65,7 +65,7 @@ describe('A document refused at the edges says why (e2e)', () => {
   }
 
   test('a file over the size limit is refused before it is read whole', async () => {
-    const before = await prisma.client.document.count({ where: { fileName: 'too-large.csv' } })
+    const before = await prisma.system.document.count({ where: { fileName: 'too-large.csv' } })
     const res = await request(http)
       .post('/api/documents')
       .set('Cookie', owner)
@@ -80,7 +80,7 @@ describe('A document refused at the edges says why (e2e)', () => {
       code: 'FILE_TOO_LARGE',
       message: 'File exceeds 15 MB',
     })
-    expect(await prisma.client.document.count({ where: { fileName: 'too-large.csv' } })).toBe(
+    expect(await prisma.system.document.count({ where: { fileName: 'too-large.csv' } })).toBe(
       before,
     )
   })
@@ -115,8 +115,43 @@ describe('A document refused at the edges says why (e2e)', () => {
       .send({})
       .expect(400)
     expect(res.body.error.code).toBe('EXTRACTION_MISSING')
-    expect((await prisma.client.document.findUniqueOrThrow({ where: { id } })).status).toBe(
+    expect((await prisma.system.document.findUniqueOrThrow({ where: { id } })).status).toBe(
       'requires_review',
     )
+  })
+
+  test('a line with no unit for a weighed ingredient is refused on confirm even when no check ran', async () => {
+    const name = `Edges Parmesan ${Date.now()}`
+    const ingredient = await prisma.system.ingredient.create({
+      data: { organizationId, name, unit: 'kg', costPerUnit: 25 },
+    })
+    try {
+      const id = await document('requires_review')
+      const res = await request(http)
+        .post(`/api/documents/${id}/confirm`)
+        .set('Cookie', owner)
+        .set('X-Location-Id', locationId)
+        .send({
+          payload: {
+            kind: 'invoice',
+            items: [{ rawName: name, quantity: 2, unit: '', unitPrice: 60 }],
+          },
+        })
+        .expect(400)
+      expect(res.body.error.code).toBe('UNIT_REQUIRED')
+      expect(res.body.error.message).toContain(name)
+      const after = await prisma.system.ingredient.findUniqueOrThrow({
+        where: { id: ingredient.id },
+      })
+      expect(Number(after.onHand)).toBe(0)
+      expect(
+        await prisma.system.inventoryTransaction.count({ where: { ingredientId: ingredient.id } }),
+      ).toBe(0)
+      expect((await prisma.system.document.findUniqueOrThrow({ where: { id } })).status).toBe(
+        'requires_review',
+      )
+    } finally {
+      await prisma.system.ingredient.delete({ where: { id: ingredient.id } })
+    }
   })
 })

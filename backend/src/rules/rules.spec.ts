@@ -1,5 +1,6 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { inUseRefusal } from './recipes'
 
 // Every rule names the writes it guards and every method allowed to make them, with the
 // function that method must call. A new method writing those rows fails the first test until
@@ -143,7 +144,12 @@ const RULES: Rule[] = [
       { at: 'modules/documents/documents.service.ts#applyInvoice', calls: ['sameName'] },
       {
         at: 'modules/documents/documents.service.ts#applyMenu',
-        calls: ['sameName', 'sameKitchen'],
+        calls: ['sameName', 'menuDishes'],
+      },
+      {
+        at: 'modules/documents/documents.service.ts#menuDishes',
+        calls: ['sameKitchen'],
+        via: true,
       },
       { at: 'modules/documents/names.ts#parkIngredients', calls: ['anyOf'] },
       { at: 'modules/documents/documents.service.ts#bindOn', calls: ['sameName'] },
@@ -257,6 +263,50 @@ const RULES: Rule[] = [
       { at: 'modules/documents/documents.service.ts#removeMenuAlias', calls: ['worksAt'] },
     ],
   },
+  {
+    name: 'a dish is not named what sales already read as another dish there',
+    writes: [
+      /(?:tx|client|db)\.menuItem\.(create|createMany|createManyAndReturn|update|updateMany|upsert)\(/,
+    ],
+    sites: [
+      { at: 'modules/menu/menu.service.ts#create', calls: ['assertNotReadAsAnother'] },
+      { at: 'modules/menu/menu.service.ts#update', calls: ['assertNotReadAsAnother'] },
+      {
+        at: 'modules/menu/menu.service.ts#assertNotReadAsAnother',
+        calls: ['salesNamesBound'],
+        via: true,
+      },
+      { at: 'modules/documents/documents.service.ts#applyMenu', calls: ['salesNamesBound'] },
+    ],
+  },
+  {
+    name: 'one paper from one vendor is recorded once, whatever way its number is written',
+    writes: [/(?:tx|client|db)\.invoice\.(create|createMany|update|updateMany|upsert)\(/],
+    sites: [
+      {
+        at: 'modules/documents/documents.service.ts#applyInvoice',
+        calls: ['assertPaperNew', 'invoiceNumberLock'],
+      },
+      {
+        at: 'modules/invoices/invoices.service.ts#create',
+        calls: ['assertPaperNew', 'invoiceNumberLock'],
+      },
+      {
+        at: 'modules/invoices/invoices.service.ts#update',
+        calls: ['assertPaperNew', 'invoiceNumberLock'],
+      },
+    ],
+  },
+  {
+    name: 'a rule between a weight and a volume names its ingredient',
+    writes: [
+      /(?:tx|client|db)\.unitConversion\s*\.(create|createMany|createManyAndReturn|update|updateMany|upsert)\(/,
+    ],
+    sites: [
+      { at: 'modules/units/units.service.ts#record', calls: ['assertNamesIngredient'] },
+      { at: 'modules/units/units.service.ts#update', calls: ['assertNamesIngredient'] },
+    ],
+  },
 ]
 
 /* ===== Reading the source ===== */
@@ -339,5 +389,56 @@ describe('every write a rule guards keeps that rule', () => {
       })
       expect(broken).toEqual([])
     })
+  })
+})
+
+describe('a recipe that something holds says what holds it', () => {
+  test('a recipe nothing holds has no refusal', () => {
+    expect(inUseRefusal('Quail filling', { parents: [], menuItems: [], batches: 0 })).toBeNull()
+  })
+
+  test('one parent is named in the sentence and the details', () => {
+    expect(
+      inUseRefusal('Quail filling', { parents: ['Quail Pancakes'], menuItems: [], batches: 0 }),
+    ).toEqual({
+      message:
+        'Quail filling is a sub-recipe of Quail Pancakes; remove it from Quail Pancakes or delete Quail Pancakes first',
+      details: [{ field: 'parentRecipe', message: 'Quail Pancakes' }],
+    })
+  })
+
+  test('several parents are sorted and listed once', () => {
+    expect(inUseRefusal('Stock', { parents: ['B', 'A', 'B'], menuItems: [], batches: 0 })).toEqual({
+      message: 'Stock is a sub-recipe of A, B; remove it from them or delete them first',
+      details: [
+        { field: 'parentRecipe', message: 'A' },
+        { field: 'parentRecipe', message: 'B' },
+      ],
+    })
+  })
+
+  test('a menu item and recorded batches join their sentences in order', () => {
+    expect(inUseRefusal('Steak Frites', { parents: [], menuItems: ['Plate'], batches: 3 })).toEqual(
+      {
+        message:
+          'Steak Frites is on the menu item Plate; take it off it first. Steak Frites has 3 production batches recorded and cannot be deleted',
+        details: [
+          { field: 'menuItem', message: 'Plate' },
+          { field: 'productionBatches', message: '3' },
+        ],
+      },
+    )
+  })
+
+  test('several menu items are sorted and one batch is singular', () => {
+    expect(inUseRefusal('Sauce', { parents: [], menuItems: ['Z', 'Y'], batches: 1 })?.message).toBe(
+      'Sauce is on the menu items Y, Z; take it off them first. Sauce has 1 production batch recorded and cannot be deleted',
+    )
+  })
+
+  test('a parent, a menu item and batches are all named', () => {
+    const refusal = inUseRefusal('R', { parents: ['P'], menuItems: ['M'], batches: 2 })
+    expect(refusal?.message.split('. ')).toHaveLength(3)
+    expect(refusal?.details).toHaveLength(3)
   })
 })

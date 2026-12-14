@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 
 export const ACCOUNTS = {
   owner: { email: 'owner@goldenfork.com', password: 'Nexus_dev1' },
@@ -80,6 +80,12 @@ export function dialog(page: Page) {
   return page.locator('dialog[open]')
 }
 
+export async function leaveUnsaved(page: Page) {
+  const asking = dialog(page).filter({ hasText: 'Are you sure you want to leave this page?' })
+  await asking.getByRole('button', { name: 'Leave' }).click()
+  await expect(asking).toHaveCount(0)
+}
+
 export async function switchLocation(page: Page, name: string) {
   await page.getByRole('combobox', { name: 'Location' }).selectOption({ label: name })
   await settled(page)
@@ -147,4 +153,14 @@ export async function recipeCost(page: Page, name: string): Promise<number> {
   const found = rows.find((r) => r.name === name)
   expect(found, `recipe ${name} not found`).toBeDefined()
   return found!.cost
+}
+
+export function choicesOf(field: Locator): Locator {
+  return field.locator('xpath=..').getByRole('listbox')
+}
+
+export async function pickOption(field: Locator, label: string): Promise<void> {
+  await field.click()
+  await field.fill(label)
+  await choicesOf(field).getByRole('option', { name: label, exact: true }).click()
 }

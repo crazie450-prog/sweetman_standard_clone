@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config'
 import type { AppConfig } from '../config/env.validation'
 import { PrismaService } from '../prisma/prisma.service'
 import { lockKey, serialized, type Serial } from '../common/utils/serialize'
-import { requireTenant } from '../tenancy/tenant-context'
+import { asOrganization, asSystem, requireTenant } from '../tenancy/tenant-context'
 import {
   BILLING_PROVIDER,
   WebhookRejected,
@@ -16,6 +16,23 @@ import { graceDays } from './subscription.guard'
 import type { Prisma } from '../generated/prisma/client'
 
 const PROVIDER_CALL_MS = 20_000
+
+/* The seats wait for each other, so one answer that never comes gives up before the next stops waiting */
+const SEATS_CALL_MS = 15_000
+
+async function answered<T>(call: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the provider did not answer')), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 /* ===== The catalogue ===== */
 
@@ -84,6 +101,8 @@ export class BillingService {
         stripeSubscriptionId: true,
         planId: true,
         currentPeriodEnd: true,
+        pastDueSince: true,
+        subscriptionEndsAt: true,
         billingSeats: true,
       },
     })
@@ -120,6 +139,8 @@ export class BillingService {
       planName: org.subscriptionStatus === 'canceled' ? null : (plan?.name ?? null),
       trialEndsAt: org.trialEndsAt?.toISOString() ?? null,
       currentPeriodEnd: org.currentPeriodEnd?.toISOString() ?? null,
+      pastDueSince: org.pastDueSince?.toISOString() ?? null,
+      endsAt: org.subscriptionEndsAt?.toISOString() ?? null,
       seats: org.billingSeats ?? (await this.activeLocations(org.id)),
       perLocation: this.perLocation(),
       provider: this.provider.name,
@@ -197,29 +218,39 @@ export class BillingService {
   async applyEvent(event: BillingEvent): Promise<{ applied: boolean }> {
     if (event.type === 'ignored') return { applied: false }
 
-    const located = event.organizationId
-      ? await this.prisma.client.organization.findUnique({ where: { id: event.organizationId } })
-      : event.customerId
-        ? await this.prisma.client.organization.findUnique({
-            where: { stripeCustomerId: event.customerId },
-          })
-        : null
+    const located = await asSystem(() =>
+      event.organizationId
+        ? this.prisma.client.organization.findUnique({ where: { id: event.organizationId } })
+        : event.customerId
+          ? this.prisma.client.organization.findUnique({
+              where: { stripeCustomerId: event.customerId },
+            })
+          : Promise.resolve(null),
+    )
     if (!located) {
       this.log.warn(`billing event ${event.id} names no organization we know`)
       return { applied: false }
     }
 
-    return serialized(this.prisma.client, lockKey('billing', located.id), async (tx) => {
-      const org = await tx.organization.findUniqueOrThrow({ where: { id: located.id } })
+    return asOrganization(located.id, () => this.applyTo(located.id, event))
+  }
+
+  private applyTo(organizationId: string, event: BillingEvent): Promise<{ applied: boolean }> {
+    return serialized(this.prisma.client, lockKey('billing', organizationId), async (tx) => {
+      const org = await tx.organization.findUniqueOrThrow({ where: { id: organizationId } })
       const seen = await tx.billingEvent.findUnique({ where: { id: event.id } })
       if (seen) return { applied: false }
 
       const occurredAt = event.occurredAt ?? new Date()
       const record = { id: event.id, organizationId: org.id, type: event.type, occurredAt }
       const onFile = this.real(org.stripeSubscriptionId)
-      const anotherSubscription =
-        (event.type === 'subscription.updated' || event.type === 'subscription.deleted') &&
-        Boolean(event.subscriptionId && onFile && event.subscriptionId !== onFile)
+      const payment = event.type === 'payment.paid' || event.type === 'payment.failed'
+      const anotherSubscription = Boolean(
+        event.subscriptionId &&
+        (onFile
+          ? event.type !== 'checkout.completed' && event.subscriptionId !== onFile
+          : payment && event.subscriptionId === org.endedSubscriptionId),
+      )
       const superseded = await tx.billingEvent.findFirst({
         where: { organizationId: org.id, occurredAt: { gt: occurredAt } },
         select: { id: true },
@@ -240,6 +271,7 @@ export class BillingService {
           if (event.subscriptionId) data.stripeSubscriptionId = event.subscriptionId
           if (identityOnly) break
           data.subscriptionStatus = event.status ?? 'active'
+          data.subscriptionEndsAt = null
           if (event.currentPeriodEnd) data.currentPeriodEnd = event.currentPeriodEnd
           if (event.quantity) data.billingSeats = event.quantity
           break
@@ -247,7 +279,11 @@ export class BillingService {
           if (event.status) data.subscriptionStatus = event.status
           if (event.planId) data.planId = event.planId
           if (event.subscriptionId) data.stripeSubscriptionId = event.subscriptionId
-          if (event.status === 'canceled') data.stripeSubscriptionId = null
+          if (event.status === 'canceled') {
+            data.stripeSubscriptionId = null
+            data.endedSubscriptionId = event.subscriptionId ?? onFile
+          }
+          if (event.endsAt !== undefined) data.subscriptionEndsAt = event.endsAt
           if (event.currentPeriodEnd) data.currentPeriodEnd = event.currentPeriodEnd
           if (event.quantity) data.billingSeats = event.quantity
           break
@@ -255,6 +291,7 @@ export class BillingService {
           data.subscriptionStatus = 'canceled'
           data.planId = null
           data.stripeSubscriptionId = null
+          data.endedSubscriptionId = event.subscriptionId ?? onFile
           break
         case 'payment.failed':
           data.subscriptionStatus = 'past_due'
@@ -264,6 +301,13 @@ export class BillingService {
           data.subscriptionStatus = 'active'
           if (event.currentPeriodEnd) data.currentPeriodEnd = event.currentPeriodEnd
           break
+      }
+
+      if (data.subscriptionStatus === 'past_due') {
+        if (!org.pastDueSince) data.pastDueSince = occurredAt
+      } else if (data.subscriptionStatus) {
+        data.pastDueSince = null
+        if (data.subscriptionStatus === 'canceled') data.subscriptionEndsAt = null
       }
 
       await tx.billingEvent.create({ data: record })
@@ -306,13 +350,13 @@ export class BillingService {
             1,
             await tx.location.count({ where: { organizationId, isActive: true } }),
           )
-          await this.provider.setQuantity(subscriptionId, seats)
+          await answered(this.provider.setQuantity(subscriptionId, seats), SEATS_CALL_MS)
           await tx.organization.update({
             where: { id: organizationId },
             data: { billingSeats: seats },
           })
         },
-        { timeout: PROVIDER_CALL_MS, lockWait: PROVIDER_CALL_MS },
+        { timeout: 2 * PROVIDER_CALL_MS, lockWait: PROVIDER_CALL_MS },
       )
     } catch (error) {
       this.log.error(

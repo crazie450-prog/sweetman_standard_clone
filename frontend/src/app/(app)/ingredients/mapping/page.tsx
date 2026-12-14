@@ -7,6 +7,7 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   SelectField,
@@ -18,6 +19,7 @@ import {
   TR,
   TextField,
   useToast,
+  ModalCancel,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { documentsService, type IngredientAlias } from '@/lib/api/services'
@@ -26,11 +28,18 @@ import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { ingredientChoices, keepingCurrent } from '@/lib/utils/options'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
+import { differs } from '@/lib/utils/differs'
 
 const EMPTY = { rawName: '', ingredientId: '' }
 
 function MappingPage() {
-  const { data: aliases = [], isLoading } = useQuery(queries.ingredientAliases())
+  const {
+    data: aliases = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.ingredientAliases())
   const { data: ingredients = [] } = useQuery(queries.ingredients())
   const invalidate = useInvalidate()
   const { can } = useCurrentUser()
@@ -110,7 +119,15 @@ function MappingPage() {
 
       {isLoading && <p className="text-sm text-text-muted">Loading…</p>}
 
-      {!isLoading && aliases.length === 0 && (
+      {isLoadingError && (
+        <QueryError
+          title="The alternative names could not be loaded."
+          error={error}
+          onRetry={refetch}
+        />
+      )}
+
+      {!isLoading && !isLoadingError && aliases.length === 0 && (
         <EmptyState
           title="No alternative names recorded"
           hint="A vendor writing an ingredient by another name adds itself here the first time a document carries it. Add one ahead of time when you already know the wording."
@@ -177,7 +194,15 @@ function MappingPage() {
         </>
       )}
 
-      <Modal open={open} onClose={() => setOpen(false)} title="Add Name">
+      <Modal
+        open={open}
+        onClose={() => {
+          setOpen(false)
+          setForm(EMPTY)
+        }}
+        title="Add Name"
+        dirty={differs(form, EMPTY)}
+      >
         <div className="grid gap-4">
           <TextField
             label="Name on documents"
@@ -195,9 +220,7 @@ function MappingPage() {
             searchable
           />
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button variant="primary" onClick={submit} disabled={adding.isPending}>
               {adding.isPending ? 'Saving…' : 'Save'}
             </Button>

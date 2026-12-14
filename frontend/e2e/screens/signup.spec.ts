@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import { apiGet, apiUrl, settled, signIn } from '../helpers'
 
 test.describe('A new organization signs itself up', () => {

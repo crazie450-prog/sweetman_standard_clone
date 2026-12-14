@@ -1,4 +1,9 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common'
 import { dayKey } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
 import { PrismaService } from '../../prisma/prisma.service'
@@ -6,7 +11,9 @@ import { notFoundOr } from '../../common/utils/missing'
 import { serialized, type Serial } from '../../common/utils/serialize'
 import { requireTenant } from '../../tenancy/tenant-context'
 import { assertReferencesOwned } from '../../tenancy/references'
-import { num } from '../../common/utils/decimal'
+import { num, numOrNull, rounded, type Numeric } from '../../common/utils/decimal'
+import { conversionRules } from '../../costing/costing.service'
+import { bridgedConversion } from '../../costing/units'
 import { catalogueLock, sameName, besides, sameKitchen, named } from '../../rules/names'
 import { CreateVendorProductDto, UpdateVendorProductDto } from './dto/vendor-products.dto'
 
@@ -20,6 +27,9 @@ type ProductRow = {
   name: string
   sku: string | null
   isActive: boolean
+  packName: string | null
+  packSize: Numeric
+  packUnit: string | null
   vendor: { id: string; name: string }
   ingredient: { id: string; name: string; unit: string } | null
 }
@@ -30,6 +40,9 @@ function toContract(row: ProductRow, lastPrice: number | null, lastReceived: str
     name: row.name,
     sku: row.sku ?? '',
     isActive: row.isActive,
+    packName: row.packName,
+    packSize: numOrNull(row.packSize),
+    packUnit: row.packUnit,
     vendorId: row.vendor.id,
     vendorName: row.vendor.name,
     ingredientId: row.ingredient?.id ?? null,
@@ -51,15 +64,38 @@ export class VendorProductsService {
     if (pairs.length === 0) return new Map<string, { price: number; at: string }>()
 
     const { locationId } = requireTenant()
-    const history = await this.prisma.client.ingredientPriceHistory.findMany({
-      where: {
-        vendorId: { in: [...new Set(pairs.map((r) => r.vendor.id))] },
-        ingredientId: { in: [...new Set(pairs.map((r) => r.ingredient!.id))] },
-        ...sameKitchen(locationId),
-      },
-      orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
-      select: { vendorId: true, ingredientId: true, costPerUnit: true, recordedAt: true },
+    const where = {
+      vendorId: { in: [...new Set(pairs.map((r) => r.vendor.id))] },
+      ingredientId: { in: [...new Set(pairs.map((r) => r.ingredient!.id))] },
+      ...sameKitchen(locationId),
+    }
+    // Only the newest moment of every vendor and ingredient is read, not the whole history: a busy kitchen
+    // adds thousands of price records a year.
+    const newest = await this.prisma.client.ingredientPriceHistory.groupBy({
+      by: ['vendorId', 'ingredientId'],
+      where,
+      _max: { recordedAt: true },
     })
+    const moments = newest.filter((n) => n.vendorId && n._max.recordedAt)
+    const history =
+      moments.length === 0
+        ? []
+        : await this.prisma.client.ingredientPriceHistory.findMany({
+            where: {
+              AND: [
+                where,
+                {
+                  OR: moments.map((n) => ({
+                    vendorId: n.vendorId,
+                    ingredientId: n.ingredientId,
+                    recordedAt: n._max.recordedAt!,
+                  })),
+                },
+              ],
+            },
+            orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
+            select: { vendorId: true, ingredientId: true, costPerUnit: true, recordedAt: true },
+          })
 
     const zone = await zoneHere(this.prisma)
     const latest = new Map<string, { price: number; at: string }>()
@@ -151,12 +187,53 @@ export class VendorProductsService {
     }
   }
 
+  /** An order is rounded to whole packs, so what a pack holds must reach the unit stock is kept in. */
+  private async packOf(
+    stated: { packSize: number | null; packUnit: string | null; packName: string | null },
+    ingredientId: string | null,
+  ) {
+    if (stated.packSize === null) return { packSize: null, packUnit: null, packName: null }
+    const ingredient = ingredientId
+      ? await this.prisma.client.ingredient.findUnique({
+          where: { id: ingredientId },
+          select: { name: true, unit: true },
+        })
+      : null
+    const packUnit = stated.packUnit?.trim() || ingredient?.unit
+    if (!packUnit) {
+      throw new BadRequestException({
+        code: 'PACK_UNIT_REQUIRED',
+        message: 'State the unit the pack size is measured in',
+      })
+    }
+    if (ingredient && ingredientId) {
+      const rules = (await conversionRules(this.prisma.client))(ingredientId)
+      const held = bridgedConversion(stated.packSize, packUnit, ingredient.unit, rules)
+      if (held === null || rounded(held, 3) <= 0) {
+        throw new BadRequestException({
+          code: 'PACK_UNIT_UNREACHED',
+          message: `A pack of ${stated.packSize} ${packUnit} cannot be counted in ${ingredient.unit}, the unit ${ingredient.name} is kept in; state it in ${ingredient.unit} or record a unit conversion first`,
+        })
+      }
+    }
+    return { packSize: stated.packSize, packUnit, packName: stated.packName?.trim() || 'case' }
+  }
+
   async create(dto: CreateVendorProductDto) {
     const ctx = requireTenant()
     await assertReferencesOwned(this.prisma.client, {
       vendorId: dto.vendorId,
       ingredientId: dto.ingredientId,
     })
+
+    const pack = await this.packOf(
+      {
+        packSize: dto.packSize ?? null,
+        packUnit: dto.packUnit ?? null,
+        packName: dto.packName ?? null,
+      },
+      dto.ingredientId || null,
+    )
 
     const created = await serialized(
       this.prisma.client,
@@ -172,6 +249,7 @@ export class VendorProductsService {
             name: dto.name.trim(),
             sku: dto.sku?.trim() || null,
             isActive: dto.isActive,
+            ...pack,
           },
           select: { id: true },
         })
@@ -190,6 +268,21 @@ export class VendorProductsService {
       ingredientId: dto.ingredientId,
     })
     const vendorId = dto.vendorId ?? current.vendorId
+    const repacked =
+      dto.packSize !== undefined ||
+      dto.packUnit !== undefined ||
+      dto.packName !== undefined ||
+      Boolean(dto.ingredientId)
+    const pack = repacked
+      ? await this.packOf(
+          {
+            packSize: dto.packSize === undefined ? numOrNull(current.packSize) : dto.packSize,
+            packUnit: dto.packUnit === undefined ? current.packUnit : dto.packUnit,
+            packName: dto.packName === undefined ? current.packName : dto.packName,
+          },
+          dto.ingredientId === undefined ? current.ingredientId : dto.ingredientId || null,
+        )
+      : {}
     const sku = dto.sku === undefined ? current.sku : (dto.sku?.trim() ?? null) || null
     await serialized(
       this.prisma.client,
@@ -209,6 +302,7 @@ export class VendorProductsService {
             sku: dto.sku === undefined ? undefined : sku,
             ingredientId: dto.ingredientId === undefined ? undefined : dto.ingredientId || null,
             isActive: dto.isActive,
+            ...pack,
           },
         })
       },

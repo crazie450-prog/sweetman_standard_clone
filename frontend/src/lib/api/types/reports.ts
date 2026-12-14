@@ -40,14 +40,19 @@ export type ActivityEvent = {
   at: string
 }
 
+export type FoodCostCoverage = 'complete' | 'partial' | 'none'
+
 export type FoodCostVariance = {
   from: string
   to: string
   theoreticalCost: number
+  comparedTheoreticalCost: number
   actualCost: number
   variance: number
   variancePct: number | null
   wasteCost: number
+  basis: { opening: number; received: number; closing: number; used: number; corrections: number }
+  coverage: { state: FoodCostCoverage; counted: number; insufficient: number }
   byCategory: { category: string; theoretical: number; actual: number; variance: number }[]
   byDish: {
     menuItemId: string

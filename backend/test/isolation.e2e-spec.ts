@@ -25,9 +25,11 @@ const OWNER_OF: [RegExp, (ids: Ids) => string[]][] = [
   [/^\/api\/recipes\/:id\/components\/:componentId$/, (i) => [i.recipe, i.component]],
   [/^\/api\/recipes\/:id(\/\w+)?$/, (i) => [i.recipe]],
   [/^\/api\/unit-conversions\/:id$/, (i) => [i.unitConversion]],
+  [/^\/api\/units\/:id$/, (i) => [i.measurementUnit]],
   [/^\/api\/users\/:id(\/[\w-]+)?$/, (i) => [i.user]],
   [/^\/api\/vendor-products\/:id$/, (i) => [i.vendorProduct]],
   [/^\/api\/vendors\/:id$/, (i) => [i.vendor]],
+  [/^\/api\/vendors\/:id\/schedules\/:locationId$/, (i) => [i.vendor, i.location]],
 ]
 
 const BY_TOKEN = /^\/api\/invitations\/:token/
@@ -39,6 +41,7 @@ const BODIES: Record<string, (ids: Ids, own: Ids) => object> = {
     quantity: 1,
     unit: 'portion',
   }),
+  'PUT /api/vendors/:id/schedules/:locationId': () => ({ weekdays: [1] }),
   'POST /api/documents/:id/map': (_, own) => ({
     rawName: 'ISOLATION PROBE',
     ingredientId: own.ingredient,
@@ -65,7 +68,7 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
   }
 
   const snapshot = async () => {
-    const db = prisma.client
+    const db = prisma.system
     const where = { organizationId: ids.organization }
     const rows = await Promise.all([
       db.vendor.findMany({ where }),
@@ -77,9 +80,12 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
       db.document.findMany({ where }),
       db.invoice.findMany({ where }),
       db.purchaseDraft.findMany({ where }),
+      db.deliverySchedule.findMany({ where }),
+      db.purchaseRejection.findMany({ where }),
       db.location.findMany({ where }),
       db.category.findMany({ where }),
       db.unitConversion.findMany({ where }),
+      db.measurementUnit.findMany({ where }),
       db.vendorProduct.findMany({ where: { vendor: where } }),
       db.user.findMany({ where }),
       db.invitation.findMany({ where }),
@@ -98,17 +104,17 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
     prisma = app.get(PrismaService)
     routes = routesOf(app)
     owner = await signIn('owner@goldenfork.com')
-    const golden = await prisma.client.organization.findFirstOrThrow({
+    const golden = await prisma.system.organization.findFirstOrThrow({
       where: { slug: 'golden-fork' },
     })
     own.location = (
-      await prisma.client.location.findFirstOrThrow({ where: { organizationId: golden.id } })
+      await prisma.system.location.findFirstOrThrow({ where: { organizationId: golden.id } })
     ).id
     own.ingredient = (
-      await prisma.client.ingredient.findFirstOrThrow({ where: { organizationId: golden.id } })
+      await prisma.system.ingredient.findFirstOrThrow({ where: { organizationId: golden.id } })
     ).id
 
-    const db = prisma.client
+    const db = prisma.system
     const org = await db.organization.findFirstOrThrow({ where: { slug: 'bella-cucina' } })
     const organizationId = org.id
     ids.organization = organizationId
@@ -122,8 +128,6 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
     ids.vendorProduct = first(
       await db.vendorProduct.findMany({ where: { vendor: { organizationId } } }),
     )
-    ids.user = first(await db.user.findMany({ where: { organizationId, role: { not: 'owner' } } }))
-
     const stamp = Date.now()
     const made = async <T extends { id: string }>(
       key: string,
@@ -134,6 +138,19 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
       ids[key] = row.id
       cleanup.unshift(() => remove(row.id))
     }
+    await made(
+      'user',
+      db.user.create({
+        data: {
+          organizationId,
+          email: `isolation.member.${stamp}@test.nexus`,
+          fullName: 'Isolation member',
+          role: 'staff',
+          hashedPassword: 'unused',
+        },
+      }),
+      (id) => db.user.delete({ where: { id } }),
+    )
     await made(
       'component',
       db.recipe.create({
@@ -156,6 +173,13 @@ describe('Nothing of one organization is reached from another (e2e)', () => {
         data: { organizationId, fromUnit: 'box', toUnit: 'kg', factor: 2 },
       }),
       (id) => db.unitConversion.delete({ where: { id } }),
+    )
+    await made(
+      'measurementUnit',
+      db.measurementUnit.create({
+        data: { organizationId, code: `isolation ${stamp}`, label: `isolation ${stamp}` },
+      }),
+      (id) => db.measurementUnit.delete({ where: { id } }),
     )
     await made(
       'document',

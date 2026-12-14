@@ -35,7 +35,7 @@ describe('Uploads while the queue is unreachable (e2e)', () => {
       .expect(200)
     const raw = login.headers['set-cookie']
     const cookie = (Array.isArray(raw) ? raw : [raw]).map((c) => c.split(';')[0]).join('; ')
-    const location = await prisma.client.location.findFirstOrThrow({
+    const location = await prisma.system.location.findFirstOrThrow({
       where: { name: 'Golden Fork — Downtown' },
     })
 
@@ -52,13 +52,13 @@ describe('Uploads while the queue is unreachable (e2e)', () => {
     try {
       expect(res.status).toBe(503)
       expect(Date.now() - started).toBeLessThan(10_000)
-      const doc = await prisma.client.document.findFirstOrThrow({
+      const doc = await prisma.system.document.findFirstOrThrow({
         where: { fileName: 'unreachable.json' },
         orderBy: { createdAt: 'desc' },
       })
       expect(doc.status).toBe('failed')
     } finally {
-      await prisma.client.document.deleteMany({ where: { fileName: 'unreachable.json' } })
+      await prisma.system.document.deleteMany({ where: { fileName: 'unreachable.json' } })
     }
   }, 20_000)
 

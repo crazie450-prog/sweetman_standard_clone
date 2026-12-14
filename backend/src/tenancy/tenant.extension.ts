@@ -22,8 +22,12 @@ export const TENANT_MODELS = new Set<string>([
   'IngredientAlias',
   'MenuItemAlias',
   'UnitConversion',
+  'MeasurementUnit',
   'VendorProduct',
   'PurchaseDraft',
+  'DeliverySchedule',
+  'DemandForecast',
+  'PurchaseRejection',
   'BillingEvent',
 ])
 
@@ -56,6 +60,8 @@ export const LOCATION_STRICT = new Set<string>([
   'Invoice',
   'Document',
   'PurchaseDraft',
+  'DeliverySchedule',
+  'PurchaseRejection',
 ])
 const LOCATION_SHARED = new Set<string>(['Recipe', 'MenuItem'])
 

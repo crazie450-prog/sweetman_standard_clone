@@ -17,6 +17,8 @@ export interface BillingEvent {
   planId?: string | null
   status?: SubscriptionState | null
   currentPeriodEnd?: Date | null
+  /** the day a canceled subscription stops; null while it renews, undefined where it is not said */
+  endsAt?: Date | null
   quantity?: number | null
   occurredAt?: Date | null
 }

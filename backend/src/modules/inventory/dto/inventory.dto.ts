@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator'
-import { PagedPeriodQuery } from '../../../common/dto/period.dto'
+import { PagedPeriodQuery, PeriodQuery } from '../../../common/dto/period.dto'
 import type { TxType } from '../../../generated/prisma/client'
 import { MONEY_MAX, Money, QUANTITY_MAX, Quantity } from '../../../common/validation/numeric'
 
@@ -15,6 +15,30 @@ export class TransactionsQuery extends PagedPeriodQuery {
   @IsOptional()
   @IsIn(TX_KINDS as unknown as string[])
   type?: TxKind
+
+  @ApiPropertyOptional({ description: 'Only movements of this ingredient' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  ingredientId?: string
+}
+
+export class TransactionsSummaryQuery extends PeriodQuery {
+  @ApiPropertyOptional({ description: 'Only movements of this ingredient' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  ingredientId?: string
+}
+
+export class StockQuery {
+  @ApiPropertyOptional({
+    description: 'A calendar day (YYYY-MM-DD); the stock as it stood at the end of it',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  at?: string
 }
 
 export class CreateTransactionDto {

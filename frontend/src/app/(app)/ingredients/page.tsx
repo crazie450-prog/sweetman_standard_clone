@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, type ReactNode } from 'react'
+import Link from 'next/link'
 import {
   Badge,
   Button,
@@ -23,11 +24,25 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  ModalCancel,
+  useUnsaved,
+  QueryError,
+  QueryErrorRow,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { ingredientsService, type Ingredient } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { CategoryField } from '@/components/catalogue/CategoryField'
+import { useLeaveGuard, useUnsavedPage } from '@/components/layout/LeaveGuard'
+import {
+  AdditionalUnits,
+  ExtraUnitsNotSaved,
+  extraUnitsOf,
+  saveExtraUnits,
+  unsettledExtra,
+  type ExtraUnit,
+} from '@/components/catalogue/AdditionalUnits'
+import { useUnitConversions } from '@/lib/api/useUnits'
 import { useActiveLocation } from '@/lib/api/useActiveLocation'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { formatDate, formatMoney } from '@/lib/utils/format'
@@ -54,17 +69,29 @@ export default function IngredientsPage() {
   const [editing, setEditing] = useState<Ingredient | null>(null)
   const [form, setForm] = useState(EMPTY)
   const [initial, setInitial] = useState(EMPTY)
+  const [extra, setExtra] = useState<ExtraUnit[]>([])
+  const [extraBefore, setExtraBefore] = useState<ExtraUnit[]>([])
+  const conversions = useUnitConversions()
+  const unsaved = useUnsaved(open, { form, extra })
+  useUnsavedPage(unsaved)
+  const { guard } = useLeaveGuard()
   const [historyFor, setHistoryFor] = useState<Ingredient | null>(null)
   const [breakdownFor, setBreakdownFor] = useState<Ingredient | null>(null)
   const [pendingDelete, setPendingDelete] = useState<Ingredient | null>(null)
   const [pendingArchive, setPendingArchive] = useState<Ingredient | null>(null)
   const toast = useToast()
   const invalidate = useInvalidate()
-  const { can, worksEverywhere } = useCurrentUser()
+  const { can, worksEverywhere, isLoading: roleLoading } = useCurrentUser()
   const location = useActiveLocation()
   const defaultsLocked = !!editing && !location.id && !worksEverywhere
 
-  const { data: ingredients = [], isLoading } = useQuery(queries.ingredientsWithArchived())
+  const {
+    data: ingredients = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery(queries.ingredientsWithArchived())
   const { data: vendors = [] } = useQuery(queries.vendors())
 
   const categories = [...new Set(ingredients.map((i) => i.category))].sort((a, b) =>
@@ -87,6 +114,8 @@ export default function IngredientsPage() {
   const openCreate = () => {
     setEditing(null)
     setForm(EMPTY)
+    setExtra([])
+    setExtraBefore([])
     setOpen(true)
   }
 
@@ -105,39 +134,25 @@ export default function IngredientsPage() {
     setEditing(i)
     setForm(values)
     setInitial(values)
+    const held = extraUnitsOf(conversions, i.id)
+    setExtra(held)
+    setExtraBefore(held)
     setOpen(true)
   }
 
   const save = useMutation({
-    mutationFn: (cost: number) => {
-      const payload = {
-        name: form.name.trim(),
-        unit: form.unit,
-        costPerUnit: cost,
-        reorderLevel:
-          form.reorderLevel === '' ? (editing ? 0 : undefined) : parseFloat(form.reorderLevel),
-        categoryId: form.categoryId || null,
-        vendorId: form.vendorId || null,
-        sku: form.sku.trim() || undefined,
-        vendorSku: location.id ? form.vendorSku.trim() : undefined,
+    mutationFn: async (cost: number) => {
+      const saved = await writeIngredient(cost)
+      if (can('manager')) {
+        try {
+          await saveExtraUnits(saved.id, saved.unit, extraBefore, extra)
+        } catch (e) {
+          throw new ExtraUnitsNotSaved(e)
+        } finally {
+          await invalidate('units')
+        }
       }
-      if (editing) {
-        const changed = (key: keyof typeof form) => form[key] !== initial[key]
-        return ingredientsService.update(editing.id, {
-          ...(changed('name') ? { name: payload.name } : {}),
-          ...(changed('unit') ? { unit: payload.unit } : {}),
-          ...(changed('costPerUnit') ? { costPerUnit: payload.costPerUnit } : {}),
-          ...(changed('reorderLevel') ? { reorderLevel: payload.reorderLevel } : {}),
-          ...(changed('categoryId') ? { categoryId: payload.categoryId } : {}),
-          ...(changed('vendorId') ? { vendorId: payload.vendorId } : {}),
-          ...(changed('sku') ? { sku: payload.sku } : {}),
-          ...(changed('vendorSku') ? { vendorSku: payload.vendorSku } : {}),
-        })
-      }
-      return ingredientsService.create({
-        ...payload,
-        onHand: !location.id || form.onHand === '' ? undefined : parseFloat(form.onHand),
-      })
+      return saved
     },
     onSuccess: async (saved) => {
       await invalidate('ingredients')
@@ -152,13 +167,60 @@ export default function IngredientsPage() {
         toast('success', editing ? 'Ingredient updated' : 'Ingredient added')
       }
     },
-    onError: (e) => toast('danger', serverMessage(e)),
+    onError: async (e) => {
+      await invalidate('ingredients')
+      if (e instanceof ExtraUnitsNotSaved) {
+        setOpen(false)
+        toast(
+          'danger',
+          `${editing ? 'Ingredient updated' : 'Ingredient added'}, but its additional units were not saved: ${serverMessage(e.reason)}`
+        )
+        return
+      }
+      toast('danger', serverMessage(e))
+    },
   })
+
+  function writeIngredient(cost: number) {
+    const payload = {
+      name: form.name.trim(),
+      unit: form.unit,
+      costPerUnit: cost,
+      reorderLevel:
+        form.reorderLevel === '' ? (editing ? 0 : undefined) : parseFloat(form.reorderLevel),
+      categoryId: form.categoryId || null,
+      vendorId: form.vendorId || null,
+      sku: form.sku.trim() || undefined,
+      vendorSku: location.id ? form.vendorSku.trim() : undefined,
+    }
+    if (editing) {
+      const changed = (key: keyof typeof form) => form[key] !== initial[key]
+      return ingredientsService.update(editing.id, {
+        ...(changed('name') ? { name: payload.name } : {}),
+        ...(changed('unit') ? { unit: payload.unit } : {}),
+        ...(changed('costPerUnit') ? { costPerUnit: payload.costPerUnit } : {}),
+        ...(changed('reorderLevel') ? { reorderLevel: payload.reorderLevel } : {}),
+        ...(changed('categoryId') ? { categoryId: payload.categoryId } : {}),
+        ...(changed('vendorId') ? { vendorId: payload.vendorId } : {}),
+        ...(changed('sku') ? { sku: payload.sku } : {}),
+        ...(changed('vendorSku') ? { vendorSku: payload.vendorSku } : {}),
+      })
+    }
+    return ingredientsService.create({
+      ...payload,
+      onHand: !location.id || form.onHand === '' ? undefined : parseFloat(form.onHand),
+    })
+  }
 
   function submit() {
     const cost = parseFloat(form.costPerUnit)
     if (!form.name.trim() || !form.unit || Number.isNaN(cost) || cost < 0) {
       toast('danger', 'Name, unit and a cost per unit are required')
+      return
+    }
+    const unsettled = can('manager') ? unsettledExtra(extra) : null
+    if (unsettled) {
+      toast('danger', unsettled)
       return
     }
     save.mutate(cost)
@@ -196,7 +258,16 @@ export default function IngredientsPage() {
             ? `Shared across the organization; vendor, cost and reorder level as ${location.name} has them`
             : 'Shared across the organization, with what every location pays and holds'
         }
-        actions={can('staff') ? <Button onClick={openCreate}>Add Ingredient</Button> : undefined}
+        actions={
+          can('staff') ? (
+            <Button onClick={openCreate}>Add Ingredient</Button>
+          ) : roleLoading ? (
+            // Holds the button's place while the role loads, so the table does not jump.
+            <Button aria-hidden tabIndex={-1} className="invisible">
+              Add Ingredient
+            </Button>
+          ) : undefined
+        }
       />
 
       <div className="mb-4 flex flex-wrap items-end gap-3">
@@ -234,6 +305,13 @@ export default function IngredientsPage() {
         <TBody>
           {isLoading ? (
             <TableEmpty colSpan={7}>Loading ingredients…</TableEmpty>
+          ) : isError ? (
+            <QueryErrorRow
+              colSpan={7}
+              title="The ingredients could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
           ) : rows.length === 0 ? (
             <TableEmpty colSpan={7}>No ingredients found.</TableEmpty>
           ) : (
@@ -316,11 +394,10 @@ export default function IngredientsPage() {
         open={open}
         onClose={() => setOpen(false)}
         title={editing ? 'Edit Ingredient' : 'Add Ingredient'}
+        dirty={unsaved}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button onClick={submit} disabled={save.isPending}>
               {editing ? 'Save Ingredient' : 'Add Ingredient'}
             </Button>
@@ -440,6 +517,31 @@ export default function IngredientsPage() {
               </div>
             )}
           </FormSection>
+
+          {can('manager') && (
+            <FormSection
+              divided
+              title="Additional units"
+              note="Units this ingredient is also written in, and how much one of each is. A recipe or a document line in such a unit is costed through it."
+            >
+              <AdditionalUnits baseUnit={form.unit} rows={extra} onChange={setExtra} />
+              <p className="mt-2 text-sm text-text-muted">
+                A unit is not in the list?{' '}
+                <Link
+                  href="/settings/measures"
+                  onNavigate={guard('/settings/measures')}
+                  className="font-medium text-primary-700 underline underline-offset-2 hover:text-primary-800 dark:text-primary-200"
+                >
+                  Add it on the Units page
+                </Link>
+              </p>
+            </FormSection>
+          )}
+          {!can('manager') && (
+            <p className="text-sm text-text-muted">
+              A unit is not in the list? Add it on the Units page
+            </p>
+          )}
         </div>
       </Modal>
 
@@ -501,7 +603,7 @@ function LocationBreakdownModal({
   ingredient: Ingredient | null
   onClose: () => void
 }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     ...queries.ingredientLocations(ingredient?.id ?? ''),
     enabled: Boolean(ingredient),
   })
@@ -527,6 +629,12 @@ function LocationBreakdownModal({
     >
       {isLoading ? (
         <p className="py-6 text-center text-sm text-text-muted">Loading…</p>
+      ) : isError ? (
+        <QueryError
+          title="The locations of this ingredient could not be loaded."
+          error={error}
+          onRetry={refetch}
+        />
       ) : !data ? null : (
         <div className="grid gap-5">
           <section>
@@ -617,7 +725,7 @@ function PriceHistoryModal({
   onClose: () => void
 }) {
   const [offset, setOffset] = usePageOffset(ingredient?.id)
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     ...queries.priceHistory(ingredient?.id ?? '', { offset, limit: PAGE_SIZE }),
     enabled: Boolean(ingredient),
   })
@@ -637,6 +745,12 @@ function PriceHistoryModal({
     >
       {isLoading ? (
         <p className="py-6 text-center text-sm text-text-muted">Loading…</p>
+      ) : isError ? (
+        <QueryError
+          title="The price history could not be loaded."
+          error={error}
+          onRetry={refetch}
+        />
       ) : records.length === 0 ? (
         <p className="py-6 text-center text-sm text-text-muted">
           No price records yet. They appear when the cost is edited or stock is received with a

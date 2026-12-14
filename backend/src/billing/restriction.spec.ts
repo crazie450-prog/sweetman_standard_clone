@@ -77,6 +77,19 @@ describe('restriction', () => {
     expect(restriction({ ...endsNow, currentPeriodEnd: days(-1) }, now, 0).restricted).toBe(true)
   })
 
+  it('counts the grace period from the failure when the provider has already moved the period on', () => {
+    const renewed = {
+      subscriptionStatus: 'past_due' as const,
+      trialEndsAt: null,
+      currentPeriodEnd: days(22),
+    }
+    expect(restriction({ ...renewed, pastDueSince: days(-6) }, now, 7)).toMatchObject({
+      restricted: false,
+      warning: true,
+    })
+    expect(restriction({ ...renewed, pastDueSince: days(-8) }, now, 7).restricted).toBe(true)
+  })
+
   it('treats a trial with no end date as running, and ignores a period on an active subscription', () => {
     expect(
       restriction(

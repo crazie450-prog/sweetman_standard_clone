@@ -1,5 +1,13 @@
-import { Children, Fragment, cloneElement, isValidElement, type ReactElement } from 'react'
+import {
+  Children,
+  Fragment,
+  cloneElement,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
 import type { ReviewIssue } from '@/lib/api/types'
+import { cn } from '@/lib/utils/cn'
 
 export type Where = { part?: number | null; line?: number; field?: string }
 
@@ -46,7 +54,16 @@ export function ReviewSummary({ issues, checking }: { issues: ReviewIssue[]; che
   const general = issues.filter(
     (i) =>
       i.line === undefined &&
-      !['name', 'number', 'yield', 'date', 'invoiceDate', 'vendorName'].includes(i.field ?? '')
+      ![
+        'name',
+        'number',
+        'yield',
+        'date',
+        'invoiceDate',
+        'vendorName',
+        'subtotal',
+        'total',
+      ].includes(i.field ?? '')
   )
   if (issues.length === 0)
     return checking ? null : (
@@ -80,10 +97,14 @@ export function ReviewSummary({ issues, checking }: { issues: ReviewIssue[]; che
 export function LineWithNotes({
   issues,
   span,
+  extra,
+  stacked = false,
   children,
 }: {
   issues: ReviewIssue[]
   span: number
+  extra?: ReactNode
+  stacked?: boolean
   children: ReactElement
 }) {
   const noted = issues.length > 0
@@ -91,12 +112,21 @@ export function LineWithNotes({
   return (
     <Fragment>
       {noted && isValidElement(row)
-        ? cloneElement(row as ReactElement<{ className?: string }>, { className: '!border-b-0' })
+        ? cloneElement(row as ReactElement<{ className?: string }>, {
+            className: cn(
+              (row as ReactElement<{ className?: string }>).props.className,
+              '!border-b-0'
+            ),
+          })
         : row}
       {noted && (
-        <tr data-notes>
-          <td colSpan={span} className="px-4 pb-3 pt-0">
+        <tr data-notes className={stacked ? 'max-md:block' : undefined}>
+          <td
+            colSpan={span}
+            className={cn('px-4 pb-3 pt-0', stacked && 'max-md:block max-md:px-3')}
+          >
             <IssueNotes issues={issues} />
+            {extra}
           </td>
         </tr>
       )}

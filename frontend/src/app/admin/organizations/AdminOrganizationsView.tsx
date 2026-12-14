@@ -11,6 +11,7 @@ import {
   SelectField,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TH,
@@ -62,9 +63,13 @@ export default function AdminOrganizationsView() {
   const [status, setStatus] = useState('')
   const [q, setQ] = useState('')
   const [offset, setOffset] = usePageOffset(status, q)
-  const { data: page, isLoading } = useQuery(
-    queries.adminOrganizations({ status, q, offset, limit: PAGE_SIZE })
-  )
+  const {
+    data: page,
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.adminOrganizations({ status, q, offset, limit: PAGE_SIZE }))
   const adminOrganizations = page?.data ?? []
 
   return (
@@ -106,7 +111,15 @@ export default function AdminOrganizationsView() {
         </THead>
         <TBody>
           {isLoading && <TableEmpty colSpan={8}>Loading organizations…</TableEmpty>}
-          {!isLoading && adminOrganizations.length === 0 && (
+          {isLoadingError && (
+            <QueryErrorRow
+              colSpan={8}
+              title="The organizations could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
+          )}
+          {!isLoading && !isLoadingError && adminOrganizations.length === 0 && (
             <TableEmpty colSpan={8}>No organizations match.</TableEmpty>
           )}
           {!isLoading &&

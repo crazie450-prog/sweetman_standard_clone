@@ -10,6 +10,7 @@ import {
   SearchInput,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TH,
@@ -22,7 +23,13 @@ import { formatMoney } from '@/lib/utils/format'
 import { queries } from '@/lib/api/queries'
 
 export default function ComponentsPage() {
-  const { data: recipes = [], isLoading } = useQuery(queries.recipes())
+  const {
+    data: recipes = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.recipes())
   const { can } = useCurrentUser()
   const [q, setQ] = useState('')
 
@@ -81,6 +88,13 @@ export default function ComponentsPage() {
         <TBody>
           {isLoading ? (
             <TableEmpty colSpan={3}>Loading components…</TableEmpty>
+          ) : isLoadingError ? (
+            <QueryErrorRow
+              colSpan={3}
+              title="The components could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
           ) : rows.length === 0 ? (
             <TableEmpty colSpan={3}>
               {components.length === 0

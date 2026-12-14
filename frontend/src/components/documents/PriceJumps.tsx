@@ -38,10 +38,11 @@ export function PriceJumps({
         Prices far from what this location pays
       </h3>
       <p className="text-[13px] text-text-muted">
-        These lines price their ingredient at more than ten times, or less than a tenth of, what
-        this location pays now. A misread figure, such as a date or a code read as a price, looks
-        like this. Check the quantity, unit and price above before confirming; on confirm the stated
-        price becomes the price here.
+        These lines price their ingredient at twice or more, or at half or less, of what this
+        location pays now. A misread figure, such as a date or a code read as a price, looks like
+        this. Check the quantity, unit and price above; if the price is right, tick Accept this
+        price on its line. The document is not confirmed until each of these lines is corrected or
+        accepted, and on confirm the stated price becomes the price here.
       </p>
       <Table>
         <THead>

@@ -13,6 +13,8 @@ import {
   InvoicesQuery,
 } from './dto/invoices.dto'
 import { pageOf, pageWindow } from '../../common/dto/pagination.dto'
+import { lockKey, serialized } from '../../common/utils/serialize'
+import { assertPaperNew, invoiceNumberLock } from '../../rules/invoices'
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{
   include: {
@@ -106,25 +108,33 @@ export class InvoicesService {
     const zone = await zoneHere(this.prisma)
     const vendorName = await this.vendorName(dto.vendorId)
 
-    const created = await this.prisma.client.invoice.create({
-      data: {
-        organizationId: ctx.organizationId,
-        locationId,
-        vendorId: dto.vendorId,
-        vendorName,
-        number: dto.number,
-        invoiceDate: recordedAt(dto.invoiceDate, zone),
-        dueDate: dto.dueDate ? statedInstant(dto.dueDate, zone) : null,
-        status: dto.status ?? 'draft',
-        subtotal,
-        tax,
-        total: money(subtotal + tax),
-        documentKey: dto.documentKey,
-        notes: dto.notes,
-        items: { create: lines },
+    const paper = { number: dto.number, vendorId: dto.vendorId ?? null, vendorName }
+    const created = await serialized(
+      this.prisma.client,
+      paper.number ? invoiceNumberLock(ctx.organizationId, paper.number) : [],
+      async (tx) => {
+        await assertPaperNew(tx, ctx.organizationId, paper)
+        return tx.invoice.create({
+          data: {
+            organizationId: ctx.organizationId,
+            locationId,
+            vendorId: dto.vendorId,
+            vendorName,
+            number: dto.number,
+            invoiceDate: recordedAt(dto.invoiceDate, zone),
+            dueDate: dto.dueDate ? statedInstant(dto.dueDate, zone) : null,
+            status: dto.status ?? 'draft',
+            subtotal,
+            tax,
+            total: money(subtotal + tax),
+            documentKey: dto.documentKey,
+            notes: dto.notes,
+            items: { create: lines },
+          },
+          include: INVOICE_INCLUDE,
+        })
       },
-      include: INVOICE_INCLUDE,
-    })
+    )
     return toContract(created, zone)
   }
 
@@ -166,33 +176,56 @@ export class InvoicesService {
     })
 
     const lines = dto.items ? lineTotals(dto.items) : null
-    const subtotal = lines
-      ? money(lines.reduce((sum, line) => sum + line.lineTotal, 0))
-      : num(current.subtotal)
-    const tax = dto.tax ?? num(current.tax)
     const zone = await zoneHere(this.prisma)
-
-    const updated = await this.prisma.client.invoice.update({
-      where: { id },
-      data: {
-        ...(dto.vendorId === undefined
-          ? {}
-          : { vendorId: dto.vendorId, vendorName: await this.vendorName(dto.vendorId) }),
-        ...(dto.number === undefined ? {} : { number: dto.number }),
-        ...(dto.invoiceDate === undefined
-          ? {}
-          : { invoiceDate: recordedAt(dto.invoiceDate, zone) }),
-        ...(dto.dueDate === undefined ? {} : { dueDate: statedInstant(dto.dueDate, zone) }),
-        ...(dto.status === undefined ? {} : { status: dto.status }),
-        ...(dto.documentKey === undefined ? {} : { documentKey: dto.documentKey }),
-        ...(dto.notes === undefined ? {} : { notes: dto.notes }),
-        subtotal,
-        tax,
-        total: money(subtotal + tax),
-        ...(lines ? { items: { deleteMany: {}, create: lines } } : {}),
+    const vendorName = dto.vendorId === undefined ? undefined : await this.vendorName(dto.vendorId)
+    const restated = dto.number !== undefined || dto.vendorId !== undefined
+    const number = dto.number === undefined ? current.number : dto.number
+    const updated = await serialized(
+      this.prisma.client,
+      [
+        lockKey('invoice', current.organizationId, id),
+        ...(restated && number ? [invoiceNumberLock(current.organizationId, number)] : []),
+      ],
+      async (tx) => {
+        const now = await tx.invoice.findUnique({ where: { id } })
+        if (!now)
+          throw new NotFoundException({ code: 'INVOICE_NOT_FOUND', message: 'Invoice not found' })
+        if (restated)
+          await assertPaperNew(
+            tx,
+            now.organizationId,
+            {
+              number: dto.number === undefined ? now.number : dto.number,
+              vendorId: (dto.vendorId === undefined ? now.vendorId : dto.vendorId) ?? null,
+              vendorName: vendorName === undefined ? now.vendorName : vendorName,
+            },
+            id,
+          )
+        const subtotal = lines
+          ? money(lines.reduce((sum, line) => sum + line.lineTotal, 0))
+          : num(now.subtotal)
+        const tax = dto.tax ?? num(now.tax)
+        return tx.invoice.update({
+          where: { id },
+          data: {
+            ...(dto.vendorId === undefined ? {} : { vendorId: dto.vendorId, vendorName }),
+            ...(dto.number === undefined ? {} : { number: dto.number }),
+            ...(dto.invoiceDate === undefined
+              ? {}
+              : { invoiceDate: recordedAt(dto.invoiceDate, zone) }),
+            ...(dto.dueDate === undefined ? {} : { dueDate: statedInstant(dto.dueDate, zone) }),
+            ...(dto.status === undefined ? {} : { status: dto.status }),
+            ...(dto.documentKey === undefined ? {} : { documentKey: dto.documentKey }),
+            ...(dto.notes === undefined ? {} : { notes: dto.notes }),
+            subtotal,
+            tax,
+            total: money(subtotal + tax),
+            ...(lines ? { items: { deleteMany: {}, create: lines } } : {}),
+          },
+          include: INVOICE_INCLUDE,
+        })
       },
-      include: INVOICE_INCLUDE,
-    })
+    )
     return toContract(updated, zone)
   }
 

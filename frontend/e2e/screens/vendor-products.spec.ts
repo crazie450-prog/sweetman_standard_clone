@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import {
   signIn,
   ACCOUNTS,
@@ -9,6 +10,8 @@ import {
   apiGet,
   apiUrl,
   apiRows,
+  leaveUnsaved,
+  pickOption,
 } from '../helpers'
 
 test.describe('Vendor products', () => {
@@ -55,7 +58,7 @@ test.describe('Vendor products', () => {
     await expect(row.locator('td').nth(0)).toHaveText('Dairy Direct')
     await expect(row.locator('td').nth(2)).toHaveText('DD-9999')
 
-    await row.locator('select').selectOption({ label: 'Unsalted Butter' })
+    await pickOption(row.getByRole('combobox'), 'Unsalted Butter')
     await expectToast(page, /Unsalted Butter/)
 
     await page.reload()
@@ -95,6 +98,7 @@ test.describe('Vendor products', () => {
     await add('Dairy Direct')
     await expectToast(page, /already sells/i)
     await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+    await leaveUnsaved(page)
 
     const rows = page.locator('tbody tr').filter({ hasText: name })
     await expect(rows).toHaveCount(2)
@@ -123,7 +127,7 @@ test.describe('Vendor products', () => {
     await page.getByRole('button', { name: '+ Add Product' }).first().click()
     await dialog(page).getByLabel('Vendor').selectOption({ label: 'Dairy Direct' })
     await dialog(page).getByLabel('Product name').fill(name)
-    await dialog(page).getByLabel('Received as').selectOption({ label: target.name })
+    await pickOption(dialog(page).getByRole('combobox', { name: 'Received as' }), target.name)
     await dialog(page).getByRole('button', { name: 'Save' }).click()
     await expectToast(page, /added/i)
 
@@ -137,7 +141,7 @@ test.describe('Vendor products', () => {
       await settled(page)
       const row = page.locator('tbody tr').filter({ hasText: name })
       await expect(row.getByText('Unmapped', { exact: true })).toHaveCount(0)
-      await expect(row.locator('select')).toHaveValue(target.id)
+      await expect(row.getByRole('combobox')).toHaveValue(`${target.name} (archived)`)
     } finally {
       await page.request.patch(apiUrl(`/api/ingredients/${target.id}`), {
         data: { isActive: true },

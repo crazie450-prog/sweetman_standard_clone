@@ -1,7 +1,7 @@
 'use client'
 
-import { useRouter } from 'next/navigation'
 import { RequireRole } from '@/components/layout/RequireRole'
+import { useLeaveGuard, useUnsavedPage } from '@/components/layout/LeaveGuard'
 import { useState } from 'react'
 import {
   Button,
@@ -13,6 +13,7 @@ import {
   UnitField,
   useToast,
   TextAreaField,
+  useUnsaved,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { recipesService, type RecipeIngredientInput, type RecipeInput } from '@/lib/api/services'
@@ -25,7 +26,9 @@ import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
 import { queries } from '@/lib/api/queries'
 import { ingredientChoices } from '@/lib/utils/options'
-import { NewIngredientDialog } from '@/components/catalogue/NewIngredientDialog'
+import { LineIngredientDialog } from '@/components/catalogue/LineIngredientDialog'
+import { UnitBridge, useUnitBridge } from '@/components/catalogue/UnitBridge'
+import { startFromLine, type IngredientStart } from '@/components/catalogue/startFromLine'
 
 const STEPS = ['Details', 'Ingredients', 'Review']
 
@@ -37,7 +40,8 @@ function NewRecipePage() {
   const { data: ingredients = [] } = useQuery(queries.ingredients())
   const { data: locations = [] } = useQuery(queries.locations())
   const [step, setStep] = useState(0)
-  const [creating, setCreating] = useState(false)
+  const [newIngredient, setNewIngredient] = useState<IngredientStart | null>(null)
+  const [searched, setSearched] = useState({ line: -1, text: '' })
   const [name, setName] = useState('')
   const [categoryId, setCategoryId] = useState('')
   const [pickedLocation, setLocationId] = useState('')
@@ -53,9 +57,23 @@ function NewRecipePage() {
   const { data: org } = useQuery(queries.organization())
   const [lines, setLines] = useState<Line[]>([EMPTY_LINE])
   const [lineError, setLineError] = useState('')
-  const router = useRouter()
+  const [saved, setSaved] = useState(false)
+  const unsaved = useUnsaved(!saved, {
+    name,
+    categoryId,
+    pickedLocation,
+    description,
+    portions,
+    targetPct,
+    yieldAmount,
+    yieldUnit,
+    lines,
+  })
+  useUnsavedPage(unsaved)
+  const { leave } = useLeaveGuard()
   const toast = useToast()
   const units = useUnits()
+  const bridge = useUnitBridge([])
 
   const ingredientById = (id: string) => ingredients.find((i) => i.id === id)
 
@@ -69,7 +87,7 @@ function NewRecipePage() {
     if (!ing) return 0
     const qty = parseFloat(l.qty)
     const inPricedUnit = convertWithin(units, qty, l.unit || ing.unit, ing.unit)
-    return inPricedUnit === null ? null : inPricedUnit * ing.sharedCostPerUnit
+    return inPricedUnit === null ? null : inPricedUnit * ing.costPerUnit
   })
   const estimate = priced.every((c) => c !== null)
     ? formatMoney(priced.reduce((sum, c) => sum + (c ?? 0), 0))
@@ -78,10 +96,13 @@ function NewRecipePage() {
   const creation = useMutation({
     mutationFn: (recipe: RecipeInput) => recipesService.create(recipe),
     onSuccess: (created) => {
+      setSaved(true)
       toast('success', 'Recipe created')
-      router.push(`/recipes/${created.id}`)
+      leave(`/recipes/${created.id}`)
     },
-    onError: (e) => toast('danger', serverMessage(e)),
+    onError: (e, recipe) => {
+      if (!bridge.caught(e, recipe.ingredients ?? [])) toast('danger', serverMessage(e))
+    },
   })
 
   function create() {
@@ -205,8 +226,10 @@ function NewRecipePage() {
                   value={line.ingredientId}
                   onChange={(e) => {
                     const ing = ingredientById(e.target.value)
-                    setLine(idx, { ingredientId: e.target.value, unit: ing?.unit ?? line.unit })
+                    const unit = line.ingredientId ? ing?.unit : line.unit || ing?.unit
+                    setLine(idx, { ingredientId: e.target.value, unit: unit ?? line.unit })
                   }}
+                  onSearch={(text) => setSearched({ line: idx, text })}
                   options={ingredientChoices(ingredients)}
                   searchable
                 />
@@ -222,6 +245,7 @@ function NewRecipePage() {
                   label="Unit"
                   pricedIn={ingredientById(line.ingredientId)?.unit}
                   ingredientId={line.ingredientId || undefined}
+                  offerUnreached
                   value={line.unit}
                   onChange={(e) => setLine(idx, { unit: e.target.value })}
                 />
@@ -247,20 +271,19 @@ function NewRecipePage() {
               >
                 + Add another line
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setCreating(true)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setNewIngredient(startFromLine(lines, searched, units))}
+              >
                 + New ingredient
               </Button>
             </div>
-            <NewIngredientDialog
-              open={creating}
-              onClose={() => setCreating(false)}
-              onCreated={(created) =>
-                setLines((ls) => {
-                  const line = { ingredientId: created.id, qty: '', unit: created.unit }
-                  const empty = ls.findIndex((l) => !l.ingredientId)
-                  return empty === -1 ? [...ls, line] : ls.map((l, i) => (i === empty ? line : l))
-                })
-              }
+            <LineIngredientDialog
+              start={newIngredient}
+              onClose={() => setNewIngredient(null)}
+              setLines={setLines}
+              toLine={(created) => ({ ingredientId: created.id, qty: '', unit: created.unit })}
             />
             {lineError && (
               <p role="alert" className="text-sm text-danger-700 dark:text-danger-100">
@@ -296,8 +319,9 @@ function NewRecipePage() {
               <dd>{estimate}</dd>
             </dl>
             <p className="text-text-muted">
-              Estimated at the organization&apos;s shared ingredient prices, the prices recipes are
-              costed at; final costing is calculated on save.
+              Estimated at the ingredient prices of the location in the header, or the
+              organization&apos;s shared prices under All locations; final costing is calculated on
+              save.
             </p>
           </div>
         )}
@@ -315,6 +339,16 @@ function NewRecipePage() {
           )}
         </div>
       </Card>
+
+      <UnitBridge
+        key={bridge.stuck ? `${bridge.stuck.ingredientId}:${bridge.stuck.unit}` : 'none'}
+        stuck={bridge.stuck}
+        onClose={bridge.close}
+        onBridged={() => {
+          bridge.close()
+          create()
+        }}
+      />
     </>
   )
 }

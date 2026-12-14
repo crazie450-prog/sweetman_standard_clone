@@ -1,11 +1,12 @@
 import type { TenantScopedClient } from '../../prisma/prisma.service'
+import { spaced } from './spacing'
 
 export type Serial = Omit<
   TenantScopedClient,
   '$transaction' | '$connect' | '$disconnect' | '$on' | '$use' | '$extends'
 >
 
-export const lockKey = (...parts: string[]) => parts.map((p) => p.trim().toLowerCase()).join(':')
+export const lockKey = (...parts: string[]) => parts.map((p) => spaced(p).toLowerCase()).join(':')
 
 export const LOCK_WAIT_MS = 3000
 

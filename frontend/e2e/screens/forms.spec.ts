@@ -1,7 +1,9 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import {
   ACCOUNTS,
   apiGet,
+  apiRows,
   apiUrl,
   dataRows,
   dialog,
@@ -221,5 +223,193 @@ test.describe('Screens offer what is there', () => {
     await signInAs(page, 'owner')
     await page.goto('/design')
     await expect(page.getByRole('heading', { name: 'Stepper + Upload' })).toHaveCount(0)
+  })
+})
+
+test.describe('A form with unsaved changes asks before it closes', () => {
+  const asking = (page: import('@playwright/test').Page) =>
+    dialog(page).filter({ hasText: 'Are you sure you want to leave this page?' })
+
+  test('the cross, Escape, the backdrop and Cancel ask, Stay keeps the text, Leave closes', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/vendors')
+    await settled(page)
+    await page.getByRole('button', { name: 'Add Vendor' }).click()
+    const form = dialog(page).filter({ hasText: 'Vendor name' })
+
+    await page.keyboard.press('Escape')
+    await expect(dialog(page)).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'Add Vendor' }).click()
+    await form.getByLabel('Vendor name').fill('Half Written Vendor')
+
+    await page.keyboard.press('Escape')
+    await expect(asking(page)).toBeVisible()
+    await expect(asking(page)).toContainText(
+      "Hey there! It looks like you're in the middle of writing something and you haven't saved all of your content."
+    )
+    await asking(page).getByRole('button', { name: 'Stay' }).click()
+    await expect(asking(page)).toHaveCount(0)
+    await expect(form.getByLabel('Vendor name')).toHaveValue('Half Written Vendor')
+
+    await form.getByRole('button', { name: 'Close' }).first().click()
+    await expect(asking(page)).toBeVisible()
+    await asking(page).getByRole('button', { name: 'Stay' }).click()
+    await expect(asking(page)).toHaveCount(0)
+
+    await form.getByRole('button', { name: 'Cancel' }).click()
+    await expect(asking(page)).toBeVisible()
+    await asking(page).getByRole('button', { name: 'Stay' }).click()
+    await expect(asking(page)).toHaveCount(0)
+
+    const box = await form.boundingBox()
+    await page.mouse.click(box!.x + box!.width + 20, box!.y + 10)
+    await expect(asking(page)).toBeVisible()
+    await asking(page).getByRole('button', { name: 'Leave' }).click()
+    await expect(dialog(page)).toHaveCount(0)
+
+    const vendors = await apiGet<{ name: string }[]>(page, '/api/vendors')
+    expect(vendors.some((v) => v.name === 'Half Written Vendor')).toBe(false)
+  })
+
+  test('a form put back as it was closes without asking', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/vendors')
+    await settled(page)
+    await dataRows(page).first().getByRole('button', { name: 'Edit' }).click()
+    const name = dialog(page).getByLabel('Vendor name')
+    const before = await name.inputValue()
+    await name.fill(`${before} changed`)
+    await name.fill(before)
+    await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog(page)).toHaveCount(0)
+  })
+
+  test('Escape asks every time, and Escape on the question is Stay', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/vendors')
+    await settled(page)
+    await page.getByRole('button', { name: 'Add Vendor' }).click()
+    const form = dialog(page).filter({ hasText: 'Vendor name' }).first()
+    await form.getByLabel('Vendor name').fill('Half Written Vendor')
+    for (let round = 0; round < 3; round++) {
+      await page.keyboard.press('Escape')
+      await expect(asking(page)).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(asking(page)).toBeHidden()
+      await expect(form.getByLabel('Vendor name')).toHaveValue('Half Written Vendor')
+    }
+    await form.getByRole('button', { name: 'Cancel' }).click()
+    await asking(page).getByRole('button', { name: 'Leave' }).click()
+    await expect(form.getByLabel('Vendor name')).toBeHidden()
+  })
+
+  test('Leave empties the form for adding a name', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/ingredients/mapping')
+    await settled(page)
+    await page.getByRole('button', { name: '+ Add Name' }).first().click()
+    await dialog(page).getByLabel('Name on documents').fill('Half Written Name')
+    await page.keyboard.press('Escape')
+    await asking(page).getByRole('button', { name: 'Leave' }).click()
+    await page.getByRole('button', { name: '+ Add Name' }).first().click()
+    await expect(dialog(page).getByLabel('Name on documents')).toHaveValue('')
+    await page.keyboard.press('Escape')
+    await expect(dialog(page).filter({ hasText: 'Name on documents' })).toBeHidden()
+  })
+
+  test('Leave empties the forms for a sale, an invitation and a batch', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await workAtFirstLocation(page)
+    for (const [path, opener, label, text] of [
+      ['/sales', 'Record New Sale', 'Quantity', '7'],
+      ['/team', 'Invite Member', 'Email', 'left.behind@example.com'],
+      ['/production', 'Record Batch', 'Made by', 'Half Written Cook'],
+    ]) {
+      await page.goto(path)
+      await settled(page)
+      await page.getByRole('button', { name: opener }).first().click()
+      const field = dialog(page).getByLabel(label).first()
+      await field.fill(text)
+      await page.keyboard.press('Escape')
+      await asking(page).getByRole('button', { name: 'Leave' }).click()
+      await expect(dialog(page)).toHaveCount(0)
+      await page.getByRole('button', { name: opener }).first().click()
+      await expect(dialog(page).getByLabel(label).first()).not.toHaveValue(text)
+      await page.keyboard.press('Escape')
+      await expect(dialog(page)).toHaveCount(0)
+    }
+  })
+
+  test('a menu item opened from a recipe asks with every location shown', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/menu')
+    await settled(page)
+    await page.getByRole('combobox', { name: 'Location' }).selectOption({ label: 'All locations' })
+    await settled(page)
+    const recipes = await apiGet<{ id: string }[]>(page, '/api/recipes')
+    await page.goto(`/menu?recipe=${recipes[0].id}`)
+    await settled(page)
+    const form = dialog(page).filter({ hasText: 'New Menu Item' }).first()
+    await form.getByRole('textbox', { name: /^Name/ }).first().fill('Half Written Dish')
+    await page.keyboard.press('Escape')
+    await expect(asking(page)).toBeVisible()
+    await asking(page).getByRole('button', { name: 'Leave' }).click()
+    await expect(form).toBeHidden()
+  })
+
+  test('the review asks before dropping a unit typed for the file, and a new ingredient starts in the unit its line is written in', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await workAtFirstLocation(page)
+    await page.goto('/documents')
+    await settled(page)
+    await page.getByLabel('Document type').selectOption('recipe')
+    const file = `asking-${stamp()}.json`
+    const syrup = `Probe Syrup ${stamp()}`
+    await page.locator('input[type="file"]').setInputFiles({
+      name: file,
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          kind: 'recipe',
+          name: `UI Asking ${file}`,
+          items: [
+            { rawName: 'Unsalted Butter', quantity: 2, unit: 'ladles' },
+            { rawName: syrup, quantity: 30, unit: 'ml' },
+          ],
+        })
+      ),
+    })
+    const row = page.locator('tbody tr').filter({ hasText: file })
+    try {
+      await row.getByRole('button', { name: 'Review' }).click({ timeout: 20000 })
+      const review = dialog(page).first()
+
+      await review.getByRole('button', { name: `New ingredient for ${syrup}` }).click()
+      const adding = dialog(page).filter({
+        has: page.getByRole('heading', { name: 'New Ingredient', exact: true }),
+      })
+      await expect(adding.getByLabel('Base unit')).toHaveValue('l')
+      await adding.getByRole('button', { name: 'Cancel' }).click()
+      await expect(adding.getByLabel('Base unit')).toBeHidden()
+
+      const units = review.getByRole('region', { name: 'Units across this file' })
+      await units.getByLabel('Add ladle as a unit').check()
+      await page.keyboard.press('Escape')
+      await expect(asking(page)).toBeVisible()
+      await asking(page).getByRole('button', { name: 'Stay' }).click()
+      await expect(units.getByLabel('Add ladle as a unit')).toBeChecked()
+      await review.getByRole('button', { name: 'Cancel' }).click()
+      await asking(page).getByRole('button', { name: 'Leave' }).click()
+      await expect(dialog(page)).toHaveCount(0)
+    } finally {
+      const docs = await apiRows<{ id: string; file: string }>(page, '/api/documents')
+      for (const d of docs.filter((x) => x.file === file))
+        await page.request.delete(apiUrl(`/api/documents/${d.id}`))
+    }
   })
 })

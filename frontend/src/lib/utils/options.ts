@@ -33,3 +33,7 @@ export function ingredientChoices(
     )
     .map((i) => ({ value: i.id, label: i.name, group: group(i) }))
 }
+
+export function unitLabel(unit: { value: string; label: string; id?: string }): string {
+  return unit.id || unit.label === unit.value ? unit.label : `${unit.label} (${unit.value})`
+}

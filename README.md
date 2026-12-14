@@ -16,10 +16,10 @@ of what was sold against what was actually consumed and wasted.
 | [`frontend/`](frontend/) | Next.js application. It reads and writes through the API only; without the API the screens are empty. See [`frontend/README.md`](frontend/README.md). |
 | [`docker-compose.yml`](docker-compose.yml) | Local infrastructure: PostgreSQL and Redis. |
 | [`docker-compose.deploy.yml`](docker-compose.deploy.yml) | The whole product from images, the way a deployment runs it. |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | A clean install from the lockfile, `prisma generate`, type check, lint and both builds. |
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Images, order of operations, migrations, health checks, staging and production, first-deploy setup. |
 | [`ENVIRONMENT.md`](ENVIRONMENT.md) | Every environment variable: what it does, whether it is required, and how to check it took effect. |
 | [`PROVIDERS.md`](PROVIDERS.md) | Each outside service at its three levels — stand-in, test key, live key — and the one check that proves a key works. |
+| [`deploy/production/`](deploy/production/README.md) | Production on one VPS under Nginx and PM2: deploy script with rollback, process file, Nginx site, backups, runbook. |
 | [`deploy/aws/`](deploy/aws/README.md) | ECS task definitions, IAM policies and the order of commands for an AWS environment. |
 | [`HANDOVER.md`](HANDOVER.md) | How the product is put together, the roles, the behaviours that are deliberate, and what is still open. |
 
@@ -98,6 +98,11 @@ The suites share one seeded database and mutate its rows, so they run with one w
 fixed order. The browser suite deliberately leaves what a confirm writes — a confirmed invoice
 cannot be deleted — so reseed (`npx prisma db seed`) before an API e2e run that follows a
 browser run, and before reading numbers off a screen by eye.
+
+The billing checks sign stand-in events with `BILLING_WEBHOOK_SECRET`. It is empty in
+`.env.example`, so set it in `backend/.env` to any string before running them: with it empty
+the API billing suite fails on the signature and the browser check of a canceled subscription
+is skipped.
 
 CI does not run the suites; it proves what a developer's machine cannot — that a fresh checkout
 installs from the lockfile and builds. Run the suites before pushing.

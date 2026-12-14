@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import Link from 'next/link'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Button, Table, TBody, TD, TH, THead, TR, useToast } from '@/components/ui'
+import { Button, Table, TBody, TD, TH, THead, TR, useModalDirty, useToast } from '@/components/ui'
 import { unitConversionsService } from '@/lib/api/services'
 import type { MissingConversion } from '@/lib/api/types'
 import { serverMessage } from '@/lib/api/error'
@@ -25,6 +25,7 @@ export function MissingConversions({
   const toast = useToast()
   const [factors, setFactors] = useState<Record<string, number | undefined>>({})
   const keyOf = (m: MissingConversion) => `${m.ingredientId}:${m.from}`
+  useModalDirty(missing.some((m) => Number(factors[keyOf(m)]) > 0))
 
   const record = useMutation({
     mutationFn: (m: MissingConversion) =>

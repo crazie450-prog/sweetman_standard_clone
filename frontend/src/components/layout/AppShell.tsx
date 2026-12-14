@@ -1,8 +1,8 @@
 'use client'
 
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import Link from 'next/link'
-import { usePathname, useRouter } from 'next/navigation'
+import { usePathname } from 'next/navigation'
 import { cn } from '@/lib/utils/cn'
 import { adoptCurrency, adoptedCurrency } from '@/lib/utils/format'
 import { Button, IconButton } from '@/components/ui'
@@ -11,6 +11,9 @@ import { authService } from '@/lib/api/services'
 import { getActiveLocationId, setActiveLocationId } from '@/lib/api/active-location'
 import { allowed, type Role } from '@/lib/auth/roles'
 import { queries } from '@/lib/api/queries'
+import { useLeaveGuard } from './LeaveGuard'
+import { LOCATION_PICKER_ID } from './LocationNeeded'
+import { LoadFailures } from './LoadFailures'
 
 async function logout(queryClient: ReturnType<typeof useQueryClient>) {
   await authService.logout().catch(() => undefined)
@@ -83,6 +86,7 @@ const ICON: Record<string, ReactNode> = {
   '/settings/properties': (
     <NavIcon d="M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M8 8h2M8 12h2M8 16h2M15 9h4a1 1 0 0 1 1 1v11M3 21h18" />
   ),
+  '/settings/measures': <NavIcon d="M4 17h16M6 17v-3M10 17v-5M14 17v-3M18 17v-5" />,
   '/settings/units': <NavIcon d="M3 7h13M13 4l3 3-3 3M21 17H8M11 14l-3 3 3 3" />,
   '/settings/categories': <NavIcon d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" />,
   '/subscription': <NavIcon d="M3 6h18v12H3zM3 10h18M6 15h4" />,
@@ -141,6 +145,7 @@ const NAV_ALL: { group: string; items: { href: string; label: string; minRole?: 
       { href: '/settings', label: 'Settings', minRole: 'admin' },
       { href: '/team', label: 'Team', minRole: 'manager' },
       { href: '/settings/properties', label: 'Property Management', minRole: 'manager' },
+      { href: '/settings/measures', label: 'Units', minRole: 'manager' },
       { href: '/settings/units', label: 'Unit Conversions', minRole: 'manager' },
       { href: '/settings/categories', label: 'Categories', minRole: 'manager' },
       { href: '/subscription', label: 'Subscription & Billing', minRole: 'owner' },
@@ -191,11 +196,12 @@ function isActive(pathname: string, href: string, all: string[]) {
 }
 
 function RailSidebar() {
-  const { data: kpis } = useQuery(queries.dashboardKpis())
+  // The badge needs one count; the dashboard's figures cost the server far more on every screen.
+  const { data: documents } = useQuery(queries.documentsSummary())
   const { data: currentUser } = useQuery(queries.orgCurrent())
   const queryClient = useQueryClient()
   const pathname = usePathname()
-  const router = useRouter()
+  const { push, guard } = useLeaveGuard()
   const NAV = useVisibleNav(currentUser?.roleKey)
   const allHrefs = NAV.flatMap((g) => g.items.map((i) => i.href))
 
@@ -233,7 +239,7 @@ function RailSidebar() {
               onClick={() => {
                 setBrowseGroup(group)
                 if (items.length === 1) {
-                  router.push(items[0].href)
+                  push(items[0].href)
                 } else if (collapsed) {
                   setCollapsed(false)
                 }
@@ -313,12 +319,13 @@ function RailSidebar() {
             aria-label={shownGroup}
           >
             {shownItems.map(({ href, label }) => {
-              const badge = href === BADGE_HREF ? kpis?.pendingDocuments : undefined
+              const badge = href === BADGE_HREF ? documents?.requires_review : undefined
               const active = isActive(pathname, href, allHrefs)
               return (
                 <Link
                   key={href}
                   href={href}
+                  onNavigate={guard(href)}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
                     'relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors',
@@ -380,6 +387,7 @@ function SidebarContent({
   const { data: currentUser } = useQuery(queries.orgCurrent())
   const queryClient = useQueryClient()
   const pathname = usePathname()
+  const { guard } = useLeaveGuard()
   const NAV = useVisibleNav(currentUser?.roleKey)
   const allHrefs = NAV.flatMap((g) => g.items.map((i) => i.href))
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -447,6 +455,7 @@ function SidebarContent({
                         <Link
                           href={href}
                           onClick={onNavigate}
+                          onNavigate={guard(href)}
                           aria-current={active ? 'page' : undefined}
                           className={cn(
                             'flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors',
@@ -520,16 +529,23 @@ export function AppShell({ children }: { children: ReactNode }) {
   adoptCurrency(organization?.currency)
   const [locationId, setLocationId] = useState(() => getActiveLocationId())
   const queryClient = useQueryClient()
+  const { guard } = useLeaveGuard()
 
   const mayReviewAllLocations = allowed(currentUser?.roleKey, 'admin')
   const known = locationId && locations.some((l) => l.id === locationId) ? locationId : ''
   const selectedLocation =
     !currentUser || mayReviewAllLocations ? known : known || (locations[0]?.id ?? '')
 
+  const reloadForLocation = useCallback(
+    () => queryClient.cancelQueries().then(() => queryClient.invalidateQueries()),
+    [queryClient]
+  )
+  const [switching, setSwitching] = useState(0)
   const changeLocation = (id: string) => {
     setLocationId(id)
     setActiveLocationId(id)
-    void queryClient.invalidateQueries()
+    setSwitching((n) => n + 1)
+    void reloadForLocation().finally(() => setSwitching((n) => n - 1))
   }
 
   useEffect(() => {
@@ -538,8 +554,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (stored && locations.some((l) => l.id === stored)) return
     if (selectedLocation === stored) return
     setActiveLocationId(selectedLocation)
-    void queryClient.invalidateQueries()
-  }, [selectedLocation, locations, currentUser, queryClient])
+    void reloadForLocation()
+  }, [selectedLocation, locations, currentUser, reloadForLocation])
 
   const today = useSyncExternalStore(
     subscribeToNothing,
@@ -618,6 +634,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <circle cx="12" cy="10" r="3" />
               </svg>
               <select
+                id={LOCATION_PICKER_ID}
                 aria-label="Location"
                 value={selectedLocation}
                 onChange={(e) => changeLocation(e.target.value)}
@@ -678,15 +695,25 @@ export function AppShell({ children }: { children: ReactNode }) {
           >
             {subscription.reason}{' '}
             {allowed(currentUser?.roleKey, 'owner') && (
-              <Link href="/subscription" className="font-semibold underline">
+              <Link
+                href="/subscription"
+                onNavigate={guard('/subscription')}
+                className="font-semibold underline"
+              >
                 Open Subscription
               </Link>
             )}
           </div>
         )}
+        <LoadFailures />
         <main
           key={adoptedCurrency()}
-          className="sunlit min-w-0 flex-1 bg-surface-subtle p-4 sm:p-6"
+          inert={switching > 0}
+          aria-busy={switching > 0}
+          className={cn(
+            'sunlit min-w-0 flex-1 bg-surface-subtle p-4 transition-opacity sm:p-6',
+            switching > 0 && 'opacity-60'
+          )}
         >
           {children}
         </main>

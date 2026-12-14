@@ -1,16 +1,24 @@
 import { Injectable } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
-import { requireTenant } from '../../tenancy/tenant-context'
+import { reachedLocations, requireTenant } from '../../tenancy/tenant-context'
 import { money, num, percent } from '../../common/utils/decimal'
 import { dayKey, daysBetween, lastDays, reportingPeriod } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
 import { WASTE_REASON_LABEL } from '../waste/reasons'
-import { foodCostVariance } from '../../costing/variance'
+import { foodCostVariance, type StockMovement } from '../../costing/variance'
 import { conversionRules } from '../../costing/costing.service'
 import { bridgedConversion } from '../../costing/units'
 import { IngredientsService } from '../ingredients/ingredients.service'
 import { ROLE_NAMES } from '../../common/utils/role-names'
 import { takings } from '../sales/takings'
+import { costHere, locationSelect } from '../ingredients/pricing'
+
+// What takings reads of a sale: its day and the quantity, price and cost of each line. A month of
+// sales is tens of thousands of lines, so the other columns are left in the database.
+const SOLD = {
+  date: true,
+  items: { select: { quantity: true, unitPrice: true, unitCost: true } },
+} as const
 
 const statedOrRecorded = (stated: Date, recorded: Date, zone: string) =>
   dayKey(stated, zone) === dayKey(recorded, zone) ? recorded : stated
@@ -35,7 +43,7 @@ export class DashboardService {
         }),
         this.prisma.client.sale.findMany({
           where: { date: { gte: since30 } },
-          include: { items: true },
+          select: SOLD,
         }),
         this.prisma.client.recipe
           .findMany({
@@ -153,7 +161,7 @@ export class DashboardService {
     const todayKey = dayKey(new Date(), zone)
     const sales = await this.prisma.client.sale.findMany({
       where: { date: { gte: lastDays(days, zone) } },
-      include: { items: true },
+      select: SOLD,
     })
     const revenue = new Array<number>(days).fill(0)
     const profit = new Array<number>(days).fill(0)
@@ -242,7 +250,7 @@ export class DashboardService {
     const zone = await zoneHere(this.prisma)
     const sales = await this.prisma.client.sale.findMany({
       where: { date: { gte: lastDays(30, zone) } },
-      include: { items: true },
+      select: SOLD,
       orderBy: [{ date: 'asc' }, { id: 'asc' }],
     })
     const byDay = new Map<string, { revenue: number; cost: number }>()
@@ -266,43 +274,76 @@ export class DashboardService {
   async foodCostVariance(fromISO?: string, toISO?: string) {
     const zone = await zoneHere(this.prisma)
     const { from, to } = reportingPeriod(fromISO, toISO, zone)
+    const reach = reachedLocations()
 
-    const [recipes, menuItems, sales, transactions, ingredients, rulesFor] = await Promise.all([
-      this.prisma.client.recipe.findMany({
-        select: {
-          id: true,
-          portions: true,
-          yieldAmount: true,
-          yieldUnit: true,
-          ingredients: { select: { ingredientId: true, quantity: true, unit: true } },
-          components: { select: { componentId: true, quantity: true, unit: true } },
-        },
-      }),
-      this.prisma.client.menuItem.findMany({
-        select: { id: true, name: true, recipes: { select: { recipeId: true, portions: true } } },
-      }),
-      this.prisma.client.sale.findMany({
-        where: { date: { gte: from, lte: to } },
-        select: { items: { select: { menuItemId: true, quantity: true } } },
-      }),
-      this.prisma.client.inventoryTransaction.findMany({
-        where: { type: { in: ['USE', 'WASTE'] }, createdAt: { gte: from, lte: to } },
-        select: { ingredientId: true, quantity: true, unit: true, type: true },
-      }),
-      this.prisma.client.ingredient.findMany({
-        select: { id: true, costPerUnit: true, unit: true, category: { select: { name: true } } },
-      }),
-      conversionRules(this.prisma.client),
-    ])
+    const [recipes, menuItems, sales, before, during, after, ingredients, rulesFor] =
+      await Promise.all([
+        this.prisma.client.recipe.findMany({
+          select: {
+            id: true,
+            portions: true,
+            yieldAmount: true,
+            yieldUnit: true,
+            ingredients: { select: { ingredientId: true, quantity: true, unit: true } },
+            components: { select: { componentId: true, quantity: true, unit: true } },
+          },
+        }),
+        this.prisma.client.menuItem.findMany({
+          select: {
+            id: true,
+            name: true,
+            recipes: { select: { recipeId: true, portions: true } },
+          },
+        }),
+        this.prisma.client.sale.findMany({
+          where: { date: { gte: from, lte: to } },
+          select: { locationId: true, items: { select: { menuItemId: true, quantity: true } } },
+        }),
+        this.prisma.client.inventoryTransaction.groupBy({
+          by: ['ingredientId', 'locationId', 'type', 'unit'],
+          where: { createdAt: { lt: from } },
+          _sum: { quantity: true },
+        }),
+        this.prisma.client.inventoryTransaction.groupBy({
+          by: ['ingredientId', 'locationId', 'type', 'unit'],
+          where: { createdAt: { gte: from, lte: to } },
+          _sum: { quantity: true },
+        }),
+        this.prisma.client.inventoryTransaction.groupBy({
+          by: ['ingredientId', 'locationId', 'type', 'unit'],
+          where: { createdAt: { gt: to } },
+          _sum: { quantity: true },
+        }),
+        this.prisma.client.ingredient.findMany({
+          select: {
+            id: true,
+            costPerUnit: true,
+            unit: true,
+            perLocation: locationSelect(requireTenant().locationId),
+            category: { select: { name: true } },
+            stock: {
+              where: reach ? { locationId: { in: reach } } : {},
+              select: { locationId: true, onHand: true },
+            },
+          },
+        }),
+        conversionRules(this.prisma.client),
+      ])
 
     const priced = new Map(ingredients.map((i) => [i.id, i]))
-    const atSharedPrice = (t: (typeof transactions)[number]) => {
-      const ingredient = priced.get(t.ingredientId)
-      if (!ingredient) return 0
-      const moved = Math.abs(num(t.quantity))
-      const inPriced =
-        bridgedConversion(moved, t.unit, ingredient.unit, rulesFor(t.ingredientId)) ?? moved
-      return inPriced * num(ingredient.costPerUnit)
+    const movement = (period: StockMovement['period']) => (row: (typeof during)[number]) => {
+      const moved = num(row._sum.quantity)
+      const ingredient = priced.get(row.ingredientId)
+      const quantity = ingredient
+        ? (bridgedConversion(moved, row.unit, ingredient.unit, rulesFor(row.ingredientId)) ?? moved)
+        : moved
+      return {
+        ingredientId: row.ingredientId,
+        locationId: row.locationId,
+        type: row.type,
+        quantity,
+        period,
+      }
     }
 
     const report = foodCostVariance({
@@ -328,16 +369,27 @@ export class DashboardService {
         recipes: m.recipes.map((mr) => ({ recipeId: mr.recipeId, portions: num(mr.portions) })),
       })),
       sales: sales.flatMap((s) =>
-        s.items.map((i) => ({ menuItemId: i.menuItemId, quantity: i.quantity })),
+        s.items.map((i) => ({
+          menuItemId: i.menuItemId,
+          quantity: i.quantity,
+          locationId: s.locationId,
+        })),
       ),
-      actual: transactions.map((t) => ({
-        ingredientId: t.ingredientId,
-        cost: atSharedPrice(t),
-        waste: t.type === 'WASTE',
-      })),
+      stock: [
+        ...before.map(movement('before')),
+        ...during.map(movement('during')),
+        ...after.map(movement('after')),
+      ],
+      held: ingredients.flatMap((i) =>
+        i.stock.map((s) => ({
+          ingredientId: i.id,
+          locationId: s.locationId,
+          onHand: num(s.onHand),
+        })),
+      ),
       ingredients: ingredients.map((i) => ({
         id: i.id,
-        costPerUnit: num(i.costPerUnit),
+        costPerUnit: costHere(i),
         unit: i.unit,
         category: i.category?.name ?? 'Uncategorized',
       })),

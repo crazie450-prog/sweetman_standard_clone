@@ -97,13 +97,13 @@ describe('Every refusal answers in one envelope with a code (e2e)', () => {
   })
 
   test('a decision already taken answers a conflict with its own code', async () => {
-    const org = await prisma.client.organization.findFirstOrThrow({
+    const org = await prisma.system.organization.findFirstOrThrow({
       where: { slug: 'golden-fork' },
     })
-    const location = await prisma.client.location.findFirstOrThrow({
+    const location = await prisma.system.location.findFirstOrThrow({
       where: { organizationId: org.id, name: 'Golden Fork — Downtown' },
     })
-    const draft = await prisma.client.purchaseDraft.create({
+    const draft = await prisma.system.purchaseDraft.create({
       data: {
         organizationId: org.id,
         locationId: location.id,
@@ -120,7 +120,7 @@ describe('Every refusal answers in one envelope with a code (e2e)', () => {
         .expect(409)
       expect(envelope(res.body).code).toBe('DRAFT_ALREADY_APPROVED')
     } finally {
-      await prisma.client.purchaseDraft.delete({ where: { id: draft.id } })
+      await prisma.system.purchaseDraft.delete({ where: { id: draft.id } })
     }
   })
 

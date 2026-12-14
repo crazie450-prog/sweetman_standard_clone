@@ -80,7 +80,7 @@ src/
   components/
     ui/           reusable primitives: Button, Card/KpiCard, Table, Field,
                   Filters, Modal, Toast, Badge, UploadZone, Stepper, EmptyState,
-                  PageHeader, Spinner
+                  QueryError, PageHeader, Spinner
     layout/       AppShell (sidebar + responsive mobile drawer + topbar + banners),
                   RequireRole
     documents/    the extraction editor shared by the review dialog and the admin panel

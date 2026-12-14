@@ -96,6 +96,8 @@ export type BillingSubscription = {
   planName: string | null
   trialEndsAt: string | null
   currentPeriodEnd: string | null
+  pastDueSince: string | null
+  endsAt: string | null
   seats: number
   perLocation: boolean
   provider: 'stub' | 'stripe'

@@ -43,6 +43,7 @@ export class TeamService {
   async list() {
     const [users, pending] = await Promise.all([
       this.prisma.client.user.findMany({
+        where: { isPlatformAdmin: false },
         orderBy: [{ isActive: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
         include: {
           locationAccess: {
@@ -92,7 +93,7 @@ export class TeamService {
       where: { id },
       include: { locationAccess: { select: { locationId: true } } },
     })
-    if (!user || user.organizationId !== ctx.organizationId) {
+    if (!user || user.organizationId !== ctx.organizationId || user.isPlatformAdmin) {
       throw new NotFoundException({ code: 'USER_NOT_FOUND', message: 'User not found' })
     }
     return { ctx, user }
@@ -167,7 +168,7 @@ export class TeamService {
     const emailDelivered = await this.mailer.sendPasswordReset(user.email, token)
     return {
       emailDelivered,
-      resetUrl: emailDelivered ? null : this.mailer.passwordResetUrl(token),
+      resetUrl: this.mailer.resetLinkForCaller(token, emailDelivered),
     }
   }
 

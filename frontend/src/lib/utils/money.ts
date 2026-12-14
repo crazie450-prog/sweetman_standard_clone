@@ -1,8 +1,16 @@
-export function roundMoney(value: number): number {
+function rounded(value: number, places: number): number {
   if (!Number.isFinite(value)) return value
   const [digits, exponent = '0'] = Math.abs(value).toPrecision(15).split('e')
-  const scaled = Math.round(Number(`${digits}e${Number(exponent) + 2}`))
-  return scaled === 0 ? 0 : Math.sign(value) * Number(`${scaled}e-2`)
+  const scaled = Math.round(Number(`${digits}e${Number(exponent) + places}`))
+  return scaled === 0 ? 0 : Math.sign(value) * Number(`${scaled}e-${places}`)
+}
+
+export function roundMoney(value: number): number {
+  return rounded(value, 2)
+}
+
+export function roundRate(value: number): number {
+  return rounded(value, 4)
 }
 
 export function percentOf(part: number, whole: number): number | null {

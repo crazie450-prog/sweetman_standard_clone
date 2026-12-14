@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger'
 import { IsNotEmpty, IsOptional, IsString, MaxLength, ValidateIf } from 'class-validator'
 import { StrictBoolean } from '../../../common/validation/boolean'
+import { Quantity } from '../../../common/validation/numeric'
 import { TrimmedName } from '../../../common/validation/trimmed'
 
 export class CreateVendorProductDto {
@@ -24,6 +25,24 @@ export class CreateVendorProductDto {
   @ValidateIf((_, value) => value !== null)
   @IsString()
   ingredientId?: string | null
+
+  @ApiPropertyOptional({ description: 'How much one pack holds; null when it is sold loose' })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @Quantity(0.001)
+  packSize?: number | null
+
+  @ApiPropertyOptional({ example: 'lb', description: 'The unit packSize is stated in' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  packUnit?: string | null
+
+  @ApiPropertyOptional({ example: 'case', description: 'What the vendor calls the pack' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  packName?: string | null
 
   @ApiPropertyOptional({ default: true })
   @IsOptional()

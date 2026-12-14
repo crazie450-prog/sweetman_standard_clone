@@ -31,6 +31,7 @@ import type {
   CategoryKind,
   DocumentType,
   PageParams,
+  PurchaseOrderStatus,
   SaleLinesParams,
   TransactionKind,
 } from './types'
@@ -142,6 +143,11 @@ export const queries = {
 
   /* ===== Vendors ===== */
   vendors: () => queryOptions({ queryKey: ['vendors'] as const, queryFn: vendorsService.list }),
+  deliverySchedules: () =>
+    queryOptions({
+      queryKey: ['delivery-schedules'] as const,
+      queryFn: vendorsService.schedules,
+    }),
   vendorSpend: () =>
     queryOptions({ queryKey: ['vendor-spend'] as const, queryFn: vendorsService.spend }),
   vendorProducts: () =>
@@ -157,9 +163,14 @@ export const queries = {
     }),
 
   /* ===== Inventory ===== */
-  inventory: () =>
-    queryOptions({ queryKey: ['inventory'] as const, queryFn: inventoryService.list }),
-  inventoryTransactions: (params: Period & PageParams & { type?: TransactionKind }) =>
+  inventory: (at?: string) =>
+    queryOptions({
+      queryKey: at ? (['inventory', 'at', at] as const) : (['inventory'] as const),
+      queryFn: () => inventoryService.list(at),
+    }),
+  inventoryTransactions: (
+    params: Period & PageParams & { type?: TransactionKind; ingredientId?: string }
+  ) =>
     queryOptions({
       queryKey: [
         'inventory-transactions',
@@ -167,16 +178,23 @@ export const queries = {
         params.from,
         params.to,
         params.type,
+        params.ingredientId,
         params.offset,
         params.limit,
       ] as const,
       queryFn: () => inventoryService.transactions(params),
       placeholderData: keepPreviousData,
     }),
-  inventoryTransactionsSummary: (period: Period) =>
+  inventoryTransactionsSummary: (period: Period, ingredientId?: string) =>
     queryOptions({
-      queryKey: ['inventory-transactions', 'summary', period.from, period.to] as const,
-      queryFn: () => inventoryService.transactionsSummary(period),
+      queryKey: [
+        'inventory-transactions',
+        'summary',
+        period.from,
+        period.to,
+        ingredientId,
+      ] as const,
+      queryFn: () => inventoryService.transactionsSummary(period, ingredientId),
     }),
   inventoryUsage: (period: Period) =>
     queryOptions({
@@ -278,14 +296,14 @@ export const queries = {
     }),
 
   /* ===== Purchasing ===== */
-  purchaseRecommendations: (params: { days: number; horizon: number }) =>
+  purchaseRecommendations: (params: { days?: number; horizon: number }) =>
     queryOptions({
       queryKey: ['purchase-recommendations', params.days, params.horizon] as const,
       queryFn: () => purchasingService.recommendations(params),
     }),
-  purchaseDrafts: (page: PageParams = {}) =>
+  purchaseDrafts: (page: PageParams & { status?: PurchaseOrderStatus } = {}) =>
     queryOptions({
-      queryKey: ['purchase-drafts', page.offset, page.limit] as const,
+      queryKey: ['purchase-drafts', page.status, page.offset, page.limit] as const,
       queryFn: () => purchasingService.drafts(page),
       placeholderData: keepPreviousData,
     }),

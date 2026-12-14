@@ -1,5 +1,6 @@
-import { expect, test } from '@playwright/test'
-import { apiGet, dataRows, settled, signInAs } from '../helpers'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
+import { apiGet, apiUrl, dataRows, onHandAt, settled, signInAs, switchLocation } from '../helpers'
 
 type DailySale = { date: string; revenue: number; cost: number; profit: number }
 type TrendPoint = { date: string; revenue: number }
@@ -131,6 +132,7 @@ test.describe('Reports', () => {
     await page.goto('/reports')
     await settled(page)
 
+    await expect(dataRows(page).first()).toBeVisible()
     const quantities = await dataRows(page).locator('td:nth-child(5)').allTextContents()
     expect(quantities.length).toBeGreaterThan(0)
     for (const value of quantities) {
@@ -151,6 +153,27 @@ test.describe('Reports', () => {
     await settled(page)
     await page.waitForTimeout(800)
     expect(await dataRows(page).count()).toBeLessThan(before)
+  })
+
+  test('the transaction list and its totals narrow to one ingredient', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await switchLocation(page, 'Golden Fork — Downtown')
+    await page.goto('/reports')
+    await settled(page)
+    await expect(dataRows(page).first()).not.toHaveText(/No transactions/, { timeout: 15000 })
+    const received = page.locator('.lift').filter({ has: page.getByText('Total Received') })
+    const everything = (await received.textContent()) ?? ''
+    const names = async () =>
+      new Set(await page.locator('tbody tr td:nth-child(3)').allInnerTexts())
+    expect((await names()).size, 'the seeded history names several ingredients').toBeGreaterThan(1)
+
+    await page.getByLabel('Ingredient').selectOption({ label: 'Beef Tenderloin' })
+    await expect.poll(async () => [...(await names())]).toEqual(['Beef Tenderloin'])
+    await expect(received).not.toHaveText(everything)
+
+    await page.getByLabel('Ingredient').selectOption({ label: 'All ingredients' })
+    await expect.poll(async () => (await names()).size).toBeGreaterThan(1)
+    await expect(received).toHaveText(everything)
   })
 
   test('the period is asked of the server, and a backwards one is named instead', async ({
@@ -198,30 +221,67 @@ test.describe('Food cost analysis', () => {
 
     const from = await page.getByLabel('From date').inputValue()
     const to = await page.getByLabel('To date').inputValue()
-    const report = await apiGet<{ theoreticalCost: number; actualCost: number; wasteCost: number }>(
-      page,
-      `/api/analytics/food-cost-variance?from=${from}&to=${to}`
-    )
+    const [report, wasteRows] = await Promise.all([
+      apiGet<{ theoreticalCost: number; actualCost: number; coverage: { state: string } }>(
+        page,
+        `/api/analytics/food-cost-variance?from=${from}&to=${to}`
+      ),
+      apiGet<{ cost: number }[]>(page, `/api/analytics/waste-breakdown?from=${from}&to=${to}`),
+    ])
     const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
     expect(report.actualCost).not.toBeCloseTo(report.theoreticalCost, 2)
 
     const actualCard = page
       .locator('.lift')
       .filter({ has: page.getByText('Actual Cost', { exact: true }) })
-    await expect(actualCard).toContainText(usd(report.actualCost))
+    await expect(actualCard).toContainText(
+      report.coverage.state === 'none' ? 'Not enough data recorded' : usd(report.actualCost)
+    )
     await expect(actualCard).not.toContainText(usd(report.theoreticalCost))
 
     const waste = page
       .locator('div')
       .filter({ has: page.getByRole('heading', { name: 'Waste Analysis' }) })
       .last()
-    await expect(waste).toContainText(usd(report.wasteCost))
+    await expect(waste).toContainText(usd(wasteRows.reduce((sum, row) => sum + row.cost, 0)))
 
     await expect(page.getByText(/calculated from invoices/i)).toHaveCount(0)
 
     await page.getByLabel('From date').fill('2026-09-30')
     await page.getByLabel('To date').fill('2026-08-01')
     await expect(waste).toContainText(usd(0))
+  })
+
+  test('a location with no stock count says not enough data was recorded, with no figure and no colour', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/analytics/food-cost')
+    await settled(page)
+    await switchLocation(page, 'Golden Fork — Riverside')
+
+    const from = await page.getByLabel('From date').inputValue()
+    const to = await page.getByLabel('To date').inputValue()
+    const locations = await apiGet<{ id: string; name: string }[]>(page, '/api/properties')
+    const riverside = locations.find((l) => l.name === 'Golden Fork — Riverside')
+    expect(riverside, 'the seeded Riverside location is missing').toBeDefined()
+    const res = await page.request.get(
+      apiUrl(`/api/analytics/food-cost-variance?from=${from}&to=${to}`),
+      { headers: { 'X-Location-Id': riverside!.id } }
+    )
+    expect(res.ok(), `food-cost report at Riverside → ${res.status()}`).toBeTruthy()
+    const report = (await res.json()) as { coverage: { state: string } }
+    expect(report.coverage.state, 'Riverside already has a stock count on record').toBe('none')
+
+    const card = (label: string) =>
+      page.locator('.lift').filter({ has: page.getByText(label, { exact: true }) })
+    await expect(card('Actual Cost')).toContainText('Not enough data recorded')
+    await expect(card('Actual Cost')).not.toContainText('of sales')
+    await expect(card('Actual Cost')).not.toContainText('$')
+    await expect(card('Variance')).toContainText('Not enough data recorded')
+    await expect(card('Variance')).not.toContainText('vs theoretical')
+    await expect(page.getByRole('heading', { name: 'Not enough data recorded' })).toBeVisible()
+    await expect(page.getByRole('main').locator('.text-success-700')).toHaveCount(0)
   })
 
   test('the report costs the dishes that were sold, standard against actual', async ({ page }) => {
@@ -268,3 +328,58 @@ test.describe('A period on any screen', () => {
     }
   })
 })
+
+for (const width of [1440, 390]) {
+  test.describe(`Food cost analysis after one count at ${width} px`, () => {
+    test.use({ viewport: { width, height: 900 } })
+
+    test('the Variance card names the theoretical cost of what was counted', async ({ page }) => {
+      await signInAs(page, 'owner')
+      await page.goto('/analytics/food-cost')
+      await settled(page)
+      await switchLocation(page, 'Golden Fork — Downtown')
+      const locations = await apiGet<{ id: string; name: string }[]>(page, '/api/properties')
+      const downtown = locations.find((l) => l.name === 'Golden Fork — Downtown')!
+      const beef = (await apiGet<{ id: string; name: string }[]>(page, '/api/ingredients')).find(
+        (i) => i.name === 'Beef Tenderloin'
+      )!
+      const shelf = await onHandAt(page, 'Beef Tenderloin', downtown.id)
+      const counted = await page.request.post(apiUrl('/api/inventory/transactions'), {
+        headers: { 'X-Location-Id': downtown.id },
+        data: { ingredientId: beef.id, type: 'COUNT', quantity: shelf },
+      })
+      expect(counted.ok(), 'the count is recorded at the shelf as it stands').toBeTruthy()
+      await page.getByRole('button', { name: 'Refresh' }).click()
+
+      const from = await page.getByLabel('From date').inputValue()
+      const to = await page.getByLabel('To date').inputValue()
+      const res = await page.request.get(
+        apiUrl(`/api/analytics/food-cost-variance?from=${from}&to=${to}`),
+        { headers: { 'X-Location-Id': downtown.id } }
+      )
+      const report = (await res.json()) as {
+        theoreticalCost: number
+        comparedTheoreticalCost: number
+        coverage: { state: string; counted: number }
+      }
+      test.skip(
+        report.coverage.state !== 'partial',
+        'every ingredient sold at Downtown is already counted on this stand'
+      )
+      const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
+      const card = (label: string) =>
+        page.locator('.lift').filter({ has: page.getByText(label, { exact: true }) })
+      const n = report.coverage.counted
+      await expect(card('Variance')).toContainText(
+        `vs ${usd(report.comparedTheoreticalCost)} theoretical of the ${n} counted ingredient${n === 1 ? '' : 's'}`
+      )
+      await expect(card('Theoretical Cost')).toContainText(usd(report.theoreticalCost))
+      await expect(page.getByRole('heading', { name: 'Actual Cost Basis' })).toBeVisible()
+      await page.screenshot({
+        path: test.info().outputPath(`food-cost-${width}-one-count.png`),
+        fullPage: true,
+        animations: 'disabled',
+      })
+    })
+  })
+}

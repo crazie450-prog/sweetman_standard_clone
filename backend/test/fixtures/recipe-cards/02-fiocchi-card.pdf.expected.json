@@ -1,0 +1,40 @@
+{
+  "recipes": [
+    {
+      "name": "Fiocchi with Brown Butter & Sage",
+      "portions": 4,
+      "items": [
+        {
+          "rawName": "fiocchi pasta",
+          "quantity": 400,
+          "unit": "g"
+        },
+        {
+          "rawName": "unsalted butter",
+          "quantity": 120,
+          "unit": "g"
+        },
+        {
+          "rawName": "sage leaves",
+          "quantity": 12,
+          "unit": ""
+        },
+        {
+          "rawName": "parmigiano, grated",
+          "quantity": 60,
+          "unit": "g"
+        },
+        {
+          "rawName": "lemon juice",
+          "quantity": 2,
+          "unit": "tbsp"
+        },
+        {
+          "rawName": "black pepper",
+          "quantity": 0,
+          "unit": "to taste"
+        }
+      ]
+    }
+  ]
+}

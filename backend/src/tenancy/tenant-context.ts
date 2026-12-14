@@ -13,6 +13,10 @@ export interface TenantContext {
 
 export const tenantStorage = new AsyncLocalStorage<TenantContext>()
 
+const systemStorage = new AsyncLocalStorage<true>()
+
+const organizationStorage = new AsyncLocalStorage<string>()
+
 export function currentTenant(): TenantContext | null {
   return tenantStorage.getStore() ?? null
 }
@@ -40,6 +44,40 @@ export function withPlatformScope<T>(fn: () => Promise<T>): Promise<T> {
 
 export function outsideTenant<T>(fn: () => Promise<T>): Promise<T> {
   return tenantStorage.exit(async () => await fn())
+}
+
+export function asSystem<T>(fn: () => Promise<T>): Promise<T> {
+  return systemStorage.run(true, async () => await fn())
+}
+
+export function asOrganization<T>(organizationId: string, fn: () => Promise<T>): Promise<T> {
+  return systemStorage.exit(() =>
+    tenantStorage.exit(() => organizationStorage.run(organizationId, async () => await fn())),
+  )
+}
+
+/** Work nobody signed in for, done at one location: the same narrowing a request there gets. */
+export function atLocationOf<T>(
+  organizationId: string,
+  locationId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return systemStorage.exit(() =>
+    tenantStorage.run(
+      { organizationId, locationId, userId: '', role: 'viewer', isPlatformAdmin: false },
+      async () => await fn(),
+    ),
+  )
+}
+
+export function rowOrganization(): string | null {
+  const ctx = tenantStorage.getStore()
+  if (ctx) return ctx.platformScope ? null : ctx.organizationId
+  return organizationStorage.getStore() ?? null
+}
+
+export function inSystemScope(): boolean {
+  return systemStorage.getStore() === true || tenantStorage.getStore()?.platformScope === true
 }
 
 export function worksAt(locationId: string | null): boolean {

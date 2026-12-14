@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common'
 import type { Prisma } from '../../generated/prisma/client'
@@ -11,7 +12,7 @@ import { serialized, type Serial } from '../../common/utils/serialize'
 import { assertChangesHere, requireTenant, worksAt } from '../../tenancy/tenant-context'
 import { assertCategoryKind, assertReferencesOwned } from '../../tenancy/references'
 import { assertLocationsActive } from '../../rules/locations'
-import { assertBuiltHere, componentMeasure, isPortionUnit } from '../../rules/recipes'
+import { assertBuiltHere, componentMeasure, inUseRefusal, isPortionUnit } from '../../rules/recipes'
 import { roleAtLeast } from '../../common/decorators/roles.decorator'
 import { money, num, numOrNull } from '../../common/utils/decimal'
 import { conversionRules, CostingService, measuringRules } from '../../costing/costing.service'
@@ -22,6 +23,7 @@ import {
   recipesContaining,
 } from '../../costing/costing.core'
 import { isConvertible, normalizeUnit, type IngredientConversion } from '../../costing/units'
+import { costHere as priceHere, locationSelect } from '../ingredients/pricing'
 import {
   sameKitchen,
   nameLock,
@@ -39,6 +41,8 @@ import {
 
 const UNPRICED = { where: { ingredient: { costPerUnit: { lte: 0 } } } } as const
 
+const UNMEASURED = { quantity: { lte: 0 } } as const
+
 const MENU_USAGE_SELECT = {
   select: { portions: true, menuItem: { select: { price: true } } },
 } as const
@@ -51,12 +55,15 @@ const menuUsageOf = (rows: MenuUsageRow[]) =>
 // ------------------------------------------------------------------ Service
 @Injectable()
 export class RecipesService {
+  private readonly log = new Logger('Recipes')
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly costing: CostingService,
   ) {}
 
   async list() {
+    const costHere = await this.costing.costsHere()
     const rows = await this.prisma.client.recipe.findMany({
       where: { status: { not: 'archived' } },
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
@@ -67,16 +74,17 @@ export class RecipesService {
         menuUsage: MENU_USAGE_SELECT,
       },
     })
+    const unmeasured = await this.unmeasuredLines(rows.map((r) => r.id))
     return rows.map((r) => ({
       id: r.id,
       name: r.name,
       category: r.category?.name ?? '',
       description: r.description ?? '',
       status: r.status,
-      cost: num(r.totalCost),
+      cost: costHere(r.id, r.totalCost),
       targetFoodCostPct: numOrNull(r.targetFoodCostPct),
       foodCostPct: recipeFoodCostPct(
-        { totalCost: num(r.totalCost), portions: r.portions },
+        { totalCost: costHere(r.id, r.totalCost), portions: r.portions },
         menuUsageOf(r.menuUsage),
       ),
       portions: r.portions,
@@ -84,10 +92,31 @@ export class RecipesService {
       yieldUnit: r.yieldUnit,
       nested: r._count.components,
       unpriced: r._count.ingredients,
+      unmeasured: unmeasured.get(r.id) ?? 0,
       usedIn: r._count.usedIn,
       location: r.location ?? null,
       updatedAt: r.updatedAt.toISOString(),
     }))
+  }
+
+  private async unmeasuredLines(recipeIds: string[]) {
+    if (recipeIds.length === 0) return new Map<string, number>()
+    const [lines, parts] = await Promise.all([
+      this.prisma.client.recipeIngredient.groupBy({
+        by: ['recipeId'],
+        where: { recipeId: { in: recipeIds }, ...UNMEASURED },
+        _count: { _all: true },
+      }),
+      this.prisma.client.recipeComponent.groupBy({
+        by: ['parentId'],
+        where: { parentId: { in: recipeIds }, ...UNMEASURED },
+        _count: { _all: true },
+      }),
+    ])
+    const out = new Map<string, number>()
+    for (const l of lines) out.set(l.recipeId, l._count._all)
+    for (const c of parts) out.set(c.parentId, (out.get(c.parentId) ?? 0) + c._count._all)
+    return out
   }
 
   async get(id: string) {
@@ -102,19 +131,21 @@ export class RecipesService {
     })
     if (!r || !worksAt(r.locationId))
       throw new NotFoundException({ code: 'RECIPE_NOT_FOUND', message: 'Recipe not found' })
+    const cost = (await this.costing.costsHere())(r.id, r.totalCost)
     return {
       id: r.id,
       name: r.name,
       category: r.category?.name ?? '',
-      cost: num(r.totalCost),
+      cost,
       targetFoodCostPct: numOrNull(r.targetFoodCostPct),
       foodCostPct: recipeFoodCostPct(
-        { totalCost: num(r.totalCost), portions: r.portions },
+        { totalCost: cost, portions: r.portions },
         menuUsageOf(r.menuUsage),
       ),
       portions: r.portions,
       nested: r._count.components,
       unpriced: r._count.ingredients,
+      unmeasured: (await this.unmeasuredLines([r.id])).get(r.id) ?? 0,
       location: r.location ?? null,
       updatedAt: r.updatedAt.toISOString(),
     }
@@ -127,7 +158,16 @@ export class RecipesService {
         category: { select: { name: true } },
         ingredients: {
           orderBy: { order: 'asc' },
-          include: { ingredient: { select: { name: true, costPerUnit: true, unit: true } } },
+          include: {
+            ingredient: {
+              select: {
+                name: true,
+                costPerUnit: true,
+                unit: true,
+                perLocation: locationSelect(requireTenant().locationId),
+              },
+            },
+          },
         },
         components: {
           orderBy: { order: 'asc' },
@@ -165,6 +205,8 @@ export class RecipesService {
       select: { parentId: true, componentId: true },
     })
     const conversions = await conversionRules(this.prisma.client)
+    const costHere = await this.costing.costsHere()
+    const cost = costHere(r.id, r.totalCost)
     return {
       id: r.id,
       name: r.name,
@@ -176,10 +218,10 @@ export class RecipesService {
       portions: r.portions,
       targetFoodCostPct: numOrNull(r.targetFoodCostPct),
       foodCostPct: recipeFoodCostPct(
-        { totalCost: num(r.totalCost), portions: r.portions },
+        { totalCost: cost, portions: r.portions },
         menuUsageOf(r.menuUsage),
       ),
-      cost: num(r.totalCost),
+      cost,
       yieldAmount: numOrNull(r.yieldAmount),
       yieldUnit: r.yieldUnit,
       ingredients: r.ingredients.map((ri) => ({
@@ -191,7 +233,7 @@ export class RecipesService {
         cost: money(
           ingredientLineCost({
             quantity: num(ri.quantity),
-            costPerUnit: num(ri.ingredient.costPerUnit),
+            costPerUnit: priceHere(ri.ingredient),
             unit: ri.unit,
             pricedIn: ri.ingredient.unit,
             conversions: conversions(ri.ingredientId, r.id),
@@ -208,7 +250,7 @@ export class RecipesService {
         cost: money(
           componentContribution(
             {
-              totalCost: num(c.component.totalCost),
+              totalCost: costHere(c.componentId, c.component.totalCost),
               portions: c.component.portions,
               yieldAmount: numOrNull(c.component.yieldAmount),
               yieldUnit: c.component.yieldUnit,
@@ -408,23 +450,32 @@ export class RecipesService {
     const { ingredients, ...data } = dto
     const name = dto.name ?? current.name
     const organizationId = requireTenant().organizationId
-    const moving = dto.locationId !== undefined && (dto.locationId ?? null) !== current.locationId
+    const placed = dto.name !== undefined || dto.locationId !== undefined
     await serialized(
       this.prisma.client,
       [
         ...nameLock('recipe', organizationId, name),
-        ...(moving ? [recipeGraphLock(organizationId)] : []),
+        ...(placed ? [recipeGraphLock(organizationId)] : []),
         unitRulesLock(organizationId),
       ],
       async (tx) => {
+        const now = await tx.recipe.findUnique({
+          where: { id },
+          select: { name: true, locationId: true, yieldAmount: true, yieldUnit: true },
+        })
+        if (!now || !worksAt(now.locationId))
+          throw new NotFoundException({ code: 'RECIPE_NOT_FOUND', message: 'Recipe not found' })
+        assertChangesHere(now.locationId, now.name)
+        const moving = dto.locationId !== undefined && (dto.locationId ?? null) !== now.locationId
         if (dto.yieldAmount !== undefined || dto.yieldUnit !== undefined) {
           await this.assertYieldStillMeasured(
             id,
-            current.name,
+            now.name,
             {
-              yieldAmount: dto.yieldAmount === undefined ? current.yieldAmount : dto.yieldAmount,
+              yieldAmount:
+                dto.yieldAmount === undefined ? numOrNull(now.yieldAmount) : dto.yieldAmount,
               yieldUnit:
-                dto.yieldUnit === undefined ? current.yieldUnit : dto.yieldUnit?.trim() || null,
+                dto.yieldUnit === undefined ? now.yieldUnit : dto.yieldUnit?.trim() || null,
             },
             tx,
           )
@@ -432,12 +483,12 @@ export class RecipesService {
         await this.assertLineUnits(ingredients, tx, id)
         if (dto.name !== undefined || dto.locationId !== undefined) {
           await this.assertNameFree(
-            name,
-            dto.locationId === undefined ? current.locationId : (dto.locationId ?? null),
+            dto.name ?? now.name,
+            dto.locationId === undefined ? now.locationId : (dto.locationId ?? null),
             id,
             tx,
           )
-          if (moving) await this.assertMovable(id, current.locationId, dto.locationId ?? null, tx)
+          if (moving) await this.assertMovable(id, now.locationId, dto.locationId ?? null, tx)
         }
         try {
           await tx.recipe.update({ where: { id }, data })
@@ -511,18 +562,37 @@ export class RecipesService {
   }
 
   async remove(id: string) {
-    await this.reachToChange(id)
+    const { name } = await this.reachToChange(id)
+    const held = await this.prisma.client.recipe.findUnique({
+      where: { id },
+      select: {
+        usedIn: { select: { parent: { select: { name: true } } } },
+        menuUsage: { select: { menuItem: { select: { name: true } } } },
+        _count: { select: { productions: true } },
+      },
+    })
+    if (!held)
+      throw new NotFoundException({ code: 'RECIPE_NOT_FOUND', message: 'Recipe not found' })
+    const refusal = inUseRefusal(name, {
+      parents: held.usedIn.map((u) => u.parent.name),
+      menuItems: held.menuUsage.map((u) => u.menuItem.name),
+      batches: held._count.productions,
+    })
+    if (refusal) throw new BadRequestException({ code: 'RECIPE_IN_USE', ...refusal })
     try {
       await this.prisma.client.recipe.delete({ where: { id } })
     } catch (e) {
-      const code = (e as { code?: string }).code
+      const code = (e as { code?: string } | null)?.code
       if (code === 'P2003') {
         throw new BadRequestException({
           code: 'RECIPE_IN_USE',
           message: 'Recipe is used as a component or menu item and cannot be deleted',
         })
       }
-      throw new NotFoundException({ code: 'RECIPE_NOT_FOUND', message: 'Recipe not found' })
+      const failure = notFoundOr(e, 'Recipe not found')
+      if (failure instanceof NotFoundException) throw failure
+      this.log.error(`Deleting recipe ${id} failed`, e instanceof Error ? e.stack : String(e))
+      throw e
     }
     await this.costing.recalcOrganization(requireTenant().organizationId)
     return { ok: true }

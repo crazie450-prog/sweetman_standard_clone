@@ -16,12 +16,16 @@ import {
   THead,
   TR,
   useToast,
+  ModalCancel,
+  useUnsaved,
+  QueryError,
 } from '@/components/ui'
 import { unitConversionsService, type UnitConversion } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 import { useUnits } from '@/lib/api/useUnits'
+import { conversionFactor, unitChoices } from './conversionForm'
 
 const EMPTY = { ingredientId: '', fromUnit: '', toUnit: '', factor: '' }
 const EVERY = 'Every ingredient and sub-recipe'
@@ -33,19 +37,22 @@ export function RecipeConversions({
   recipe: { id: string; name: string; ingredients: { ingredientId: string; name: string }[] }
   manage: boolean
 }) {
-  const { data: conversions = [] } = useQuery(queries.unitConversions())
+  const {
+    data: conversions = [],
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.unitConversions())
   const own = conversions.filter((c) => c.recipeId === recipe.id)
   const units = useUnits()
   const invalidate = useInvalidate()
   const toast = useToast()
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const [pendingRemove, setPendingRemove] = useState<UnitConversion | null>(null)
 
-  const unitChoices = [
-    { value: '', label: 'Choose a unit' },
-    ...units.map((u) => ({ value: u.value, label: `${u.label} (${u.value})` })),
-  ]
+  const choices = unitChoices(units)
   const lineChoices = [
     { value: '', label: EVERY },
     ...[...new Map(recipe.ingredients.map((i) => [i.ingredientId, i.name])).entries()].map(
@@ -72,16 +79,12 @@ export function RecipeConversions({
   })
 
   function submit() {
-    const factor = Number(form.factor.trim().replace(',', '.'))
-    if (!form.fromUnit || !form.toUnit) {
-      toast('danger', 'Both units are required')
+    const parsed = conversionFactor(form)
+    if ('error' in parsed) {
+      toast('danger', parsed.error)
       return
     }
-    if (!Number.isFinite(factor) || factor <= 0) {
-      toast('danger', 'The factor must be a positive number')
-      return
-    }
-    creation.mutate(factor)
+    creation.mutate(parsed.factor)
   }
 
   const removal = useMutation({
@@ -116,7 +119,9 @@ export function RecipeConversions({
         Read here before the ingredient&apos;s own rules and the shared ones, and nowhere else: a
         cup of oil in this recipe, a portion of a sub-recipe measured by the piece.
       </p>
-      {own.length === 0 ? (
+      {isLoadingError ? (
+        <QueryError title="The conversions could not be loaded." error={error} onRetry={refetch} />
+      ) : own.length === 0 ? (
         <p className="mt-3 text-sm text-text-muted">None recorded for this recipe.</p>
       ) : (
         <div className="mt-3">
@@ -158,12 +163,11 @@ export function RecipeConversions({
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={`Conversion for ${recipe.name}`}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button onClick={submit} disabled={creation.isPending}>
               Save
             </Button>
@@ -184,13 +188,13 @@ export function RecipeConversions({
               label="From unit"
               value={form.fromUnit}
               onChange={(e) => setForm({ ...form, fromUnit: e.target.value })}
-              options={unitChoices}
+              options={choices}
             />
             <SelectField
               label="To unit"
               value={form.toUnit}
               onChange={(e) => setForm({ ...form, toUnit: e.target.value })}
-              options={unitChoices}
+              options={choices}
             />
             <TextField
               label="Factor"

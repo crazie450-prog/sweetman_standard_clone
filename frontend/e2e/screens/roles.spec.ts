@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
 import {
   ACCOUNTS,
   apiUrl,
@@ -15,7 +16,7 @@ import {
 
 /* ===== Navigation ===== */
 
-const NAV_ITEMS = { owner: 25, manager: 23, staff: 17 }
+const NAV_ITEMS = { owner: 26, manager: 24, staff: 17 }
 
 function railGroups(page: Page) {
   return page

@@ -1,12 +1,14 @@
 import { api } from '../client'
 import type { DocumentStatus } from '@/components/ui'
 import type {
+  AcceptedMatch,
   ConfirmResult,
   ConfirmSummary,
   DocumentDetail,
   DocumentJob,
   DocumentsSummary,
   DocumentType,
+  EarlierUpload,
   ExtractionPayload,
   FileUnitsInput,
   FileUnitsRow,
@@ -14,7 +16,9 @@ import type {
   MenuItemAlias,
   Page,
   PageParams,
-  ReviewIssue,
+  NewIngredientChoice,
+  ReviewCheck,
+  ReviewChoices,
 } from '../types'
 import { searchOf } from './period'
 
@@ -25,6 +29,7 @@ export const DOCUMENT_FORMATS = [
   'WEBP',
   'AVIF',
   'XLSX',
+  'XLS',
   'DOC',
   'DOCX',
   'CSV',
@@ -38,7 +43,10 @@ export const documentsService = {
   summary: (type?: DocumentType): Promise<DocumentsSummary> =>
     api.get<DocumentsSummary>(`/api/documents/summary${searchOf({ type })}`),
   detail: (id: string): Promise<DocumentDetail> => api.get<DocumentDetail>(`/api/documents/${id}`),
-  upload: (file: File, type: DocumentType): Promise<{ id: string; status: string }> => {
+  upload: (
+    file: File,
+    type: DocumentType
+  ): Promise<{ id: string; status: string; duplicateOf: EarlierUpload[] }> => {
     const form = new FormData()
     form.append('file', file)
     form.append('type', type)
@@ -47,27 +55,47 @@ export const documentsService = {
   confirm: (
     id: string,
     payload?: ExtractionPayload,
-    createMissing = false
+    choices: ReviewChoices = {}
   ): Promise<ConfirmSummary> =>
-    api.post(`/api/documents/${id}/confirm`, { ...(payload ? { payload } : {}), createMissing }),
+    api.post(`/api/documents/${id}/confirm`, {
+      ...(payload ? { payload } : {}),
+      createNames: choices.createNames ?? [],
+      acceptedPriceJumps: choices.acceptedPriceJumps ?? [],
+      acceptedMatches: choices.acceptedMatches ?? [],
+    }),
   check: (
     id: string,
     payload: ExtractionPayload,
-    createMissing = false
-  ): Promise<{ issues: ReviewIssue[] }> =>
-    api.post(`/api/documents/${id}/check`, { payload, createMissing }),
+    choices: ReviewChoices = {}
+  ): Promise<ReviewCheck> =>
+    api.post(`/api/documents/${id}/check`, {
+      payload,
+      createNames: choices.createNames ?? [],
+      acceptedMatches: choices.acceptedMatches ?? [],
+    }),
   fileUnits: (id: string): Promise<{ ingredients: FileUnitsRow[] }> =>
     api.get(`/api/documents/${id}/file-units`),
-  saveFileUnits: (id: string, body: FileUnitsInput): Promise<{ added: number; recorded: number }> =>
+  saveFileUnits: (
+    id: string,
+    body: FileUnitsInput
+  ): Promise<{ added: number; recorded: number; units: number }> =>
     api.post(`/api/documents/${id}/file-units`, body),
   confirmMany: (
     ids: string[],
-    createMissing = false,
-    edited?: { id: string; payload: ExtractionPayload }
+    createNames: NewIngredientChoice[] = [],
+    edited?: { id: string; payload: ExtractionPayload; acceptedMatches?: AcceptedMatch[] },
+    accepted: { id: string; acceptedMatches: AcceptedMatch[] }[] = []
   ): Promise<{ results: ConfirmResult[] }> =>
-    api.post('/api/documents/confirm-many', { ids, createMissing, ...(edited ? { edited } : {}) }),
+    api.post('/api/documents/confirm-many', {
+      ids,
+      createNames,
+      ...(edited ? { edited } : {}),
+      ...(accepted.length > 0 ? { accepted } : {}),
+    }),
   retry: (id: string): Promise<{ id: string; status: string }> =>
     api.post(`/api/documents/${id}/retry`),
+  readAgain: (id: string): Promise<{ id: string; status: string }> =>
+    api.post(`/api/documents/${id}/read-again`),
   mapName: (id: string, rawName: string, ingredientId: string): Promise<DocumentDetail> =>
     api.post<DocumentDetail>(`/api/documents/${id}/map`, { rawName, ingredientId }),
   remove: (id: string): Promise<{ id: string; deleted: boolean }> =>

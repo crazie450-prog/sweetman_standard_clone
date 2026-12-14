@@ -3,8 +3,12 @@ import { ApiCookieAuth, ApiOperation, ApiTags } from '@nestjs/swagger'
 import { Roles } from '../../common/decorators/roles.decorator'
 import { IngredientsService } from '../ingredients/ingredients.service'
 import { InventoryService } from './inventory.service'
-import { TransactionsQuery, CreateTransactionDto } from './dto/inventory.dto'
-import { PeriodQuery } from '../../common/dto/period.dto'
+import {
+  TransactionsQuery,
+  TransactionsSummaryQuery,
+  StockQuery,
+  CreateTransactionDto,
+} from './dto/inventory.dto'
 import { PageQuery } from '../../common/dto/pagination.dto'
 
 @ApiTags('inventory')
@@ -18,10 +22,12 @@ export class InventoryController {
 
   @Get('inventory')
   @ApiOperation({
-    summary: 'What each location holds, an archived ingredient with stock left on it included',
+    summary:
+      'What each location holds, an archived ingredient with stock left on it included; at=YYYY-MM-DD answers with what was held at the end of that day, valued at the current prices',
   })
-  list() {
-    return this.ingredients.list('held')
+  async list(@Query() { at }: StockQuery) {
+    if (!at) return this.ingredients.list('held')
+    return this.inventory.heldAt(at, await this.ingredients.list(true))
   }
 
   @Get('inventory/transactions')
@@ -38,7 +44,7 @@ export class InventoryController {
     summary:
       'Value received, used, wasted and counted over the period, and the net of them, across every movement rather than one page',
   })
-  transactionsSummary(@Query() query: PeriodQuery) {
+  transactionsSummary(@Query() query: TransactionsSummaryQuery) {
     return this.inventory.transactionsSummary(query)
   }
 

@@ -1,10 +1,12 @@
-import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common'
+import { ErrorReporterService } from '../../observability/error-reporter.service'
 import { ConfigService } from '@nestjs/config'
 import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq'
 import IORedis from 'ioredis'
-import { Prisma, type Document } from '../../generated/prisma/client'
+import type { Document, Extraction } from '../../generated/prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { StorageService } from '../../storage/storage.service'
+import { asOrganization, asSystem } from '../../tenancy/tenant-context'
 import {
   DOCUMENT_EXTRACTOR,
   ExtractionRefused,
@@ -26,6 +28,7 @@ export const DOCUMENTS_QUEUE = 'documents'
 
 interface DocumentJob {
   documentId: string
+  fresh?: boolean
 }
 
 function connection(config: AppConfig) {
@@ -77,6 +80,7 @@ function withSubRecipesInside(results: ExtractionResult[]): ExtractionResult[] {
   return nested.map((payload) => ({
     payload,
     confidence: results.find((r) => r.payload === payload)?.confidence ?? null,
+    readBy: results[0].readBy,
   }))
 }
 
@@ -125,8 +129,11 @@ export class DocumentsQueue implements OnModuleDestroy {
     }
   }
 
-  async enqueue(documentId: string): Promise<string> {
-    const job = await answered(this.queue.add('extract', { documentId }, JOB_OPTS), ENQUEUE_WAIT_MS)
+  async enqueue(documentId: string, fresh = false): Promise<string> {
+    const job = await answered(
+      this.queue.add('extract', fresh ? { documentId, fresh } : { documentId }, JOB_OPTS),
+      ENQUEUE_WAIT_MS,
+    )
     return job.id as string
   }
 
@@ -135,6 +142,8 @@ export class DocumentsQueue implements OnModuleDestroy {
     this.conn.disconnect()
   }
 }
+
+const WRITE_PARTS_MS = 30_000
 
 @Injectable()
 export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
@@ -148,6 +157,7 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
     private readonly storage: StorageService,
     @Inject(DOCUMENT_EXTRACTOR) private readonly extractor: DocumentExtractor,
     @Inject(ConfigService) config: AppConfig,
+    @Optional() private readonly reporter?: ErrorReporterService,
   ) {
     this.conn = connection(config)
   }
@@ -169,23 +179,33 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   async releaseStaleConfirms() {
-    const { count } = await this.prisma.client.document.updateMany({
-      where: {
-        status: 'processing',
-        extractions: { some: {} },
-        updatedAt: { lt: new Date(Date.now() - STALE_CONFIRM_MS) },
-      },
-      data: { status: 'requires_review' },
-    })
+    const { count } = await asSystem(() =>
+      this.prisma.client.document.updateMany({
+        where: {
+          status: 'processing',
+          extractions: { some: {} },
+          updatedAt: { lt: new Date(Date.now() - STALE_CONFIRM_MS) },
+        },
+        data: { status: 'requires_review' },
+      }),
+    )
     if (count > 0) this.log.warn(`${count} document(s) cut off mid-confirm returned to review`)
     return count
   }
 
   private async process(job: Job<DocumentJob>) {
     const { documentId } = job.data
-    const doc = await this.prisma.client.document.findUnique({ where: { id: documentId } })
+    const doc = await asSystem(() =>
+      this.prisma.client.document.findUnique({ where: { id: documentId } }),
+    )
     if (!doc) return
+    return asOrganization(doc.organizationId, () =>
+      this.extractClaimed(doc, job.data.fresh === true),
+    )
+  }
 
+  private async extractClaimed(doc: Document, fresh: boolean) {
+    const documentId = doc.id
     const claimed = await this.prisma.client.document.updateMany({
       where: {
         id: documentId,
@@ -195,7 +215,7 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
     })
     if (claimed.count === 0) return
     try {
-      await this.extractInto(doc)
+      await this.extractInto(doc, fresh)
     } catch (error) {
       await this.prisma.client.document.updateMany({
         where: { id: documentId, status: 'processing' },
@@ -205,7 +225,9 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async extractInto(doc: Document) {
+  private async extractInto(doc: Document, fresh: boolean) {
+    const earlier = fresh ? null : await this.earlierReading(doc)
+    if (earlier) return this.reuse(doc, earlier)
     const documentId = doc.id
     const buffer = await this.storage.get(doc.fileKey)
     const results = await this.extractor.extract(
@@ -220,6 +242,10 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
     const readable: ExtractionResult[] = []
     const unreadable: string[] = []
     for (const result of results) {
+      if (result.refused) {
+        unreadable.push(result.refused)
+        continue
+      }
       try {
         result.payload = withUnitCodes(
           namedMenu(readExtracted(result.payload, doc.type), doc.fileName),
@@ -237,66 +263,109 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
     const label = (n: number) => (total > 1 ? `${doc.fileName} (${n}/${total})` : doc.fileName)
     const [first, ...rest] = kept
 
-    const ops: Prisma.PrismaPromise<unknown>[] = [
-      this.prisma.client.extraction.create({
+    await this.prisma.client.$transaction(
+      async (tx) => {
+        const won = await tx.document.updateMany({
+          where: { id: documentId, status: 'processing' },
+          data: { status: 'requires_review', fileName: label(1) },
+        })
+        if (won.count === 0) return
+        await tx.extraction.create({
+          data: {
+            organizationId: doc.organizationId,
+            documentId: doc.id,
+            payload: first.payload as object,
+            confidence: first.confidence,
+            ...first.readBy,
+          },
+        })
+        for (const [i, r] of rest.entries()) {
+          await tx.document.create({
+            data: {
+              organizationId: doc.organizationId,
+              locationId: doc.locationId,
+              type: doc.type,
+              fileKey: doc.fileKey,
+              fileName: label(i + 2),
+              mimeType: doc.mimeType,
+              size: doc.size,
+              status: 'requires_review',
+              uploadedById: doc.uploadedById,
+              extractions: {
+                create: {
+                  organizationId: doc.organizationId,
+                  payload: r.payload as object,
+                  confidence: r.confidence,
+                  ...r.readBy,
+                },
+              },
+            },
+          })
+        }
+        for (const [i, error] of unreadable.entries()) {
+          await tx.document.create({
+            data: {
+              organizationId: doc.organizationId,
+              locationId: doc.locationId,
+              type: doc.type,
+              fileKey: doc.fileKey,
+              fileName: label(kept.length + i + 1),
+              mimeType: doc.mimeType,
+              size: doc.size,
+              status: 'failed',
+              error: error.slice(0, 500),
+              uploadedById: doc.uploadedById,
+            },
+          })
+        }
+      },
+      { timeout: WRITE_PARTS_MS },
+    )
+  }
+
+  private async earlierReading(doc: Document) {
+    if (!doc.fingerprint) return null
+    const reading = await this.prisma.client.extraction.findFirst({
+      where: {
+        organizationId: doc.organizationId,
+        model: { not: null },
+        document: {
+          organizationId: doc.organizationId,
+          fingerprint: doc.fingerprint,
+          type: doc.type,
+          locationId: doc.locationId,
+          id: { not: doc.id },
+        },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      include: { document: { select: { fileKey: true } } },
+    })
+    if (!reading) return null
+    const parts = await this.prisma.client.document.count({
+      where: { fileKey: reading.document.fileKey },
+    })
+    return parts === 1 ? reading : null
+  }
+
+  private async reuse(doc: Document, reading: Extraction) {
+    await this.prisma.client.$transaction(async (tx) => {
+      const won = await tx.document.updateMany({
+        where: { id: doc.id, status: 'processing' },
+        data: { status: 'requires_review' },
+      })
+      if (won.count === 0) return
+      await tx.extraction.create({
         data: {
           organizationId: doc.organizationId,
           documentId: doc.id,
-          payload: first.payload as object,
-          confidence: first.confidence,
+          payload: reading.payload as object,
+          confidence: reading.confidence,
+          model: reading.model,
+          promptVersion: reading.promptVersion,
+          reusedFrom: reading.documentId,
         },
-      }),
-      this.prisma.client.document.update({
-        where: { id: documentId },
-        data: { status: 'requires_review', fileName: label(1) },
-      }),
-    ]
-
-    rest.forEach((r, i) => {
-      ops.push(
-        this.prisma.client.document.create({
-          data: {
-            organizationId: doc.organizationId,
-            locationId: doc.locationId,
-            type: doc.type,
-            fileKey: doc.fileKey,
-            fileName: label(i + 2),
-            mimeType: doc.mimeType,
-            size: doc.size,
-            status: 'requires_review',
-            uploadedById: doc.uploadedById,
-            extractions: {
-              create: {
-                organizationId: doc.organizationId,
-                payload: r.payload as object,
-                confidence: r.confidence,
-              },
-            },
-          },
-        }),
-      )
+      })
     })
-
-    unreadable.forEach((error, i) => {
-      ops.push(
-        this.prisma.client.document.create({
-          data: {
-            organizationId: doc.organizationId,
-            locationId: doc.locationId,
-            type: doc.type,
-            fileKey: doc.fileKey,
-            fileName: label(kept.length + i + 1),
-            mimeType: doc.mimeType,
-            size: doc.size,
-            status: 'failed',
-            error: error.slice(0, 500),
-            uploadedById: doc.uploadedById,
-          },
-        }),
-      )
-    })
-
-    await this.prisma.client.$transaction(ops)
   }
 
   private async onFailed(job: Job<DocumentJob> | undefined, err: Error) {
@@ -307,11 +376,17 @@ export class DocumentsWorker implements OnModuleInit, OnModuleDestroy {
       return
     }
     this.log.error(`extract failed: ${err.message}`)
+    this.reporter?.notify(err, { path: `documents:extract:${job.data.documentId}` })
     try {
-      await this.prisma.client.document.updateMany({
-        where: { id: job.data.documentId },
-        data: { status: 'failed', error: err.message.slice(0, 500) },
-      })
+      await asSystem(() =>
+        this.prisma.client.document.updateMany({
+          where: {
+            id: job.data.documentId,
+            OR: [{ status: 'queued' }, { status: 'processing', extractions: { none: {} } }],
+          },
+          data: { status: 'failed', error: err.message.slice(0, 500) },
+        }),
+      )
     } catch (error) {
       this.log.error(
         `document ${job.data.documentId} could not be marked failed: ${(error as Error).message}`,

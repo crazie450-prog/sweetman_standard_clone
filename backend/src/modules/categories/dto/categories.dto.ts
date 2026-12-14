@@ -2,7 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { IsIn, IsOptional } from 'class-validator'
 import { CATEGORY_NAME_MAX, TrimmedName } from '../../../common/validation/trimmed'
 import type { CategoryKind } from '../../../generated/prisma/client'
-import { KINDS } from '../categories.service'
+
+export const KINDS = ['ingredient', 'recipe', 'menu'] as const
 
 export class CreateCategoryDto {
   @ApiProperty({ example: 'Meat & Poultry' })

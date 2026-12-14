@@ -25,10 +25,14 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  ModalCancel,
+  useUnsaved,
+  QueryErrorRow,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { salesService } from '@/lib/api/services'
 import { DocumentUploadButton, PendingReview } from '@/components/documents/DocumentUpload'
+import { LocationNeeded } from '@/components/layout/LocationNeeded'
 import { serverMessage } from '@/lib/api/error'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
@@ -111,7 +115,12 @@ export default function SalesPage() {
   const [from, setFrom] = useState(() => lastDays(30).from)
   const [to, setTo] = useState(() => lastDays(30).to)
   const backwards = endsBeforeBegins({ from, to })
-  const { data: dailyRows = [] } = useQuery({
+  const {
+    data: dailyRows = [],
+    isError: dailyFailed,
+    error: dailyError,
+    refetch: refetchDaily,
+  } = useQuery({
     ...queries.salesDaily(from, to),
     enabled: !backwards,
   })
@@ -127,6 +136,13 @@ export default function SalesPage() {
   const [saleQty, setSaleQty] = useState('1')
   const day = useRestaurantDay()
   const [saleDate, setSaleDate] = useState('')
+  const unsaved = useUnsaved(recordOpen, { saleItem, saleQty, saleDate })
+  const closeRecord = () => {
+    setRecordOpen(false)
+    setSaleItem('')
+    setSaleQty('1')
+    setSaleDate('')
+  }
 
   const visibleDaily = useMemo(() => {
     const minRev = numberOr(minRevenue, -Infinity)
@@ -162,7 +178,12 @@ export default function SalesPage() {
     maxTotal: moneyOrNone(maxRevenue),
   }
   const [lineOffset, setLineOffset] = usePageOffset(...Object.values(lineFilter))
-  const { data: linePage } = useQuery({
+  const {
+    data: linePage,
+    isError: linesFailed,
+    error: linesError,
+    refetch: refetchLines,
+  } = useQuery({
     ...queries.salesIndividual({ ...lineFilter, offset: lineOffset, limit: PAGE_SIZE }),
     enabled: !backwards,
   })
@@ -230,33 +251,35 @@ export default function SalesPage() {
 
       <PendingReview type="sales" />
 
-      <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
-        <KpiCard label="Sales" value={kpi.sales} tone="slate" icon={<Icon name="cart" />} />
-        <KpiCard
-          label="Revenue"
-          value={formatMoney(kpi.revenue)}
-          tone="success"
-          icon={<Icon name="dollar" />}
-        />
-        <KpiCard
-          label="Food Cost"
-          value={formatMoney(kpi.cost)}
-          tone="warning"
-          icon={<Icon name="wallet" />}
-        />
-        <KpiCard
-          label="Profit"
-          value={formatMoney(kpi.profit)}
-          tone="success"
-          icon={<Icon name="trend" />}
-        />
-        <KpiCard
-          label="Food Cost %"
-          value={formatPercent(kpi.pct)}
-          tone="success"
-          icon={<Icon name="percent" />}
-        />
-      </div>
+      {!dailyFailed && (
+        <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
+          <KpiCard label="Sales" value={kpi.sales} tone="slate" icon={<Icon name="cart" />} />
+          <KpiCard
+            label="Revenue"
+            value={formatMoney(kpi.revenue)}
+            tone="success"
+            icon={<Icon name="dollar" />}
+          />
+          <KpiCard
+            label="Food Cost"
+            value={formatMoney(kpi.cost)}
+            tone="warning"
+            icon={<Icon name="wallet" />}
+          />
+          <KpiCard
+            label="Profit"
+            value={formatMoney(kpi.profit)}
+            tone="success"
+            icon={<Icon name="trend" />}
+          />
+          <KpiCard
+            label="Food Cost %"
+            value={formatPercent(kpi.pct)}
+            tone="success"
+            icon={<Icon name="percent" />}
+          />
+        </div>
+      )}
 
       {can('staff') && (
         <div className="mb-6 flex flex-wrap gap-2">
@@ -269,6 +292,7 @@ export default function SalesPage() {
             + Record New Sale
           </Button>
           <DocumentUploadButton type="sales" label="Import sales report" />
+          {!locationId && <LocationNeeded action="record a sale" className="self-center" />}
         </div>
       )}
 
@@ -414,7 +438,14 @@ export default function SalesPage() {
             </TR>
           </THead>
           <TBody>
-            {visibleDaily.length === 0 ? (
+            {dailyFailed ? (
+              <QueryErrorRow
+                colSpan={6}
+                title="The daily sales could not be loaded."
+                error={dailyError}
+                onRetry={refetchDaily}
+              />
+            ) : visibleDaily.length === 0 ? (
               <TableEmpty colSpan={6}>No sales data found for selected date range.</TableEmpty>
             ) : (
               visibleDaily.map((r) => (
@@ -442,7 +473,14 @@ export default function SalesPage() {
             </TR>
           </THead>
           <TBody>
-            {visibleIndividual.length === 0 ? (
+            {linesFailed ? (
+              <QueryErrorRow
+                colSpan={5}
+                title="The sold items could not be loaded."
+                error={linesError}
+                onRetry={refetchLines}
+              />
+            ) : visibleIndividual.length === 0 ? (
               <TableEmpty colSpan={5}>No sales data found for selected date range.</TableEmpty>
             ) : (
               visibleIndividual.map((r) => (
@@ -464,13 +502,12 @@ export default function SalesPage() {
 
       <Modal
         open={recordOpen}
-        onClose={() => setRecordOpen(false)}
+        onClose={closeRecord}
+        dirty={unsaved}
         title="Record New Sale"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setRecordOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={closeRecord} />
             <Button onClick={submitSale} disabled={recording.isPending}>
               Record Sale
             </Button>

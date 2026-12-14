@@ -3,7 +3,13 @@ import { APP_GUARD } from '@nestjs/core'
 import { ConfigModule, ConfigService } from '@nestjs/config'
 import { LoggerModule } from 'nestjs-pino'
 import { validateEnv, type AppConfig } from './config/env.validation'
-import { LOG_REDACT, logBase, logProps } from './observability/log-context'
+import {
+  LOG_REDACT,
+  logBase,
+  logProps,
+  maskedRequest,
+  requestId,
+} from './observability/log-context'
 import { PrismaModule } from './prisma/prisma.module'
 import { HealthModule } from './health/health.module'
 import { MailerModule } from './mailer/mailer.module'
@@ -54,7 +60,8 @@ import { ObservabilityModule } from './observability/observability.module'
               ? { target: 'pino-pretty', options: { singleLine: true } }
               : undefined,
           redact: LOG_REDACT,
-          genReqId: (req) => (req.headers['x-request-id'] as string) ?? crypto.randomUUID(),
+          serializers: { req: maskedRequest },
+          genReqId: (req) => requestId(req.headers['x-request-id']),
           base: logBase(config),
           customProps: logProps,
         },

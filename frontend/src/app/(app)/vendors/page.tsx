@@ -28,12 +28,18 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  ModalCancel,
+  useUnsaved,
+  QueryError,
+  QueryErrorRow,
 } from '@/components/ui'
+import { DeliveryDays, deliveryDaysText } from '@/components/vendors/DeliveryDays'
 import { cn } from '@/lib/utils/cn'
-import { formatDate, formatMoney, formatMonthShort } from '@/lib/utils/format'
+import { formatDate, formatDayShort, formatMoney, formatMonthShort } from '@/lib/utils/format'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { vendorsService, type Vendor } from '@/lib/api/services'
+import { vendorsService, type DeliverySchedule, type Vendor } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
+import { useActiveLocationId } from '@/lib/api/useActiveLocation'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
@@ -41,6 +47,47 @@ import { queries } from '@/lib/api/queries'
 const TABS = ['Vendors', 'Analytics'] as const
 
 const EMPTY = { name: '', contact: '', phone: '', notes: '', status: 'active' as const }
+
+function DeliveriesCell({
+  schedules,
+  oneKitchen,
+  vendor,
+  onEdit,
+}: {
+  schedules: DeliverySchedule[]
+  oneKitchen: boolean
+  vendor: string
+  onEdit?: () => void
+}) {
+  const [schedule] = schedules
+  const next = oneKitchen ? schedule?.nextDelivery : null
+  const days = !schedule
+    ? onEdit
+      ? 'Set days'
+      : 'Not set'
+    : oneKitchen
+      ? deliveryDaysText(schedule)
+      : `${schedules.length} ${schedules.length === 1 ? 'location' : 'locations'}`
+  return (
+    <>
+      {onEdit ? (
+        <button
+          type="button"
+          aria-label={`Delivery days of ${vendor}: ${schedule ? days : 'not set'}`}
+          onClick={onEdit}
+          className="rounded text-left font-medium text-primary-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-600 dark:text-primary-300"
+        >
+          {days}
+        </button>
+      ) : (
+        <span className={schedule ? undefined : 'text-text-muted'}>{days}</span>
+      )}
+      {next && (
+        <p className="text-xs whitespace-nowrap text-text-muted">next {formatDayShort(next)}</p>
+      )}
+    </>
+  )
+}
 
 export default function VendorsPage() {
   const [q, setQ] = useState('')
@@ -55,21 +102,43 @@ export default function VendorsPage() {
     notes: string
     status: 'active' | 'inactive'
   }>(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const [pendingDelete, setPendingDelete] = useState<Vendor | null>(null)
   const [invoicesOf, setInvoicesOf] = useState<Vendor | null>(null)
+  const [deliveriesOf, setDeliveriesOf] = useState<Vendor | null>(null)
+  const locationId = useActiveLocationId()
+  const { data: schedules = [] } = useQuery(queries.deliverySchedules())
   const toast = useToast()
   const invalidate = useInvalidate()
   const { can } = useCurrentUser()
 
-  const { data: vendors = [], isLoading } = useQuery(queries.vendors())
+  const {
+    data: vendors = [],
+    isLoading,
+    isError: vendorsFailed,
+    error: vendorsError,
+    refetch: refetchVendors,
+  } = useQuery(queries.vendors())
 
-  const { data: spend = [], isFetching: spendLoading } = useQuery({
+  const {
+    data: spend = [],
+    isFetching: spendLoading,
+    isError: spendFailed,
+    error: spendError,
+    refetch: refetchSpend,
+  } = useQuery({
     ...queries.vendorSpend(),
     enabled: tab === 'Analytics',
   })
 
   const [invoiceOffset, setInvoiceOffset] = usePageOffset(invoicesOf?.id)
-  const { data: invoicePage, isLoading: invoicesLoading } = useQuery({
+  const {
+    data: invoicePage,
+    isLoading: invoicesLoading,
+    isError: invoicesFailed,
+    error: invoicesError,
+    refetch: refetchInvoices,
+  } = useQuery({
     ...queries.invoices(invoicesOf?.id ?? '', { offset: invoiceOffset, limit: PAGE_SIZE }),
     enabled: invoicesOf !== null,
   })
@@ -147,22 +216,24 @@ export default function VendorsPage() {
         subtitle="Manage suppliers and track ingredient pricing"
       />
 
-      <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="Total Vendors"
-          value={vendors.length}
-          hint={
-            <span className="text-primary-700 dark:text-primary-400">{activeCount} active</span>
-          }
-        />
-        <KpiCard label="Products Tracked" value={productsTracked} />
-        <KpiCard label="30-Day Spend" value={formatMoney(spend30)} />
-        <KpiCard
-          label="Largest Catalog"
-          value={topByProducts?.name ?? '—'}
-          hint={topByProducts ? `${topByProducts.products} products` : undefined}
-        />
-      </div>
+      {!vendorsFailed && (
+        <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <KpiCard
+            label="Total Vendors"
+            value={vendors.length}
+            hint={
+              <span className="text-primary-700 dark:text-primary-400">{activeCount} active</span>
+            }
+          />
+          <KpiCard label="Products Tracked" value={productsTracked} />
+          <KpiCard label="30-Day Spend" value={formatMoney(spend30)} />
+          <KpiCard
+            label="Largest Catalog"
+            value={topByProducts?.name ?? '—'}
+            hint={topByProducts ? `${topByProducts.products} products` : undefined}
+          />
+        </div>
+      )}
 
       <div
         className="mb-4 flex gap-1 border-b border-border"
@@ -206,13 +277,14 @@ export default function VendorsPage() {
             </div>
           </div>
 
-          <Table pinActions>
+          <Table pinActions compact>
             <THead>
               <TR>
                 <TH>Vendor</TH>
                 <TH>Contact</TH>
                 <TH>Products</TH>
                 <TH>Ingredients</TH>
+                <TH>Deliveries</TH>
                 <TH>Last invoice</TH>
                 <TH>Status</TH>
                 <TH className="text-right">Actions</TH>
@@ -220,9 +292,16 @@ export default function VendorsPage() {
             </THead>
             <TBody>
               {isLoading ? (
-                <TableEmpty colSpan={7}>Loading vendors…</TableEmpty>
+                <TableEmpty colSpan={8}>Loading vendors…</TableEmpty>
+              ) : vendorsFailed ? (
+                <QueryErrorRow
+                  colSpan={8}
+                  title="The vendors could not be loaded."
+                  error={vendorsError}
+                  onRetry={refetchVendors}
+                />
               ) : rows.length === 0 ? (
-                <TableEmpty colSpan={7}>
+                <TableEmpty colSpan={8}>
                   No vendors found. Add your first vendor to get started.
                 </TableEmpty>
               ) : (
@@ -240,6 +319,14 @@ export default function VendorsPage() {
                     </TD>
                     <TD>{v.products}</TD>
                     <TD>{v.ingredients}</TD>
+                    <TD>
+                      <DeliveriesCell
+                        schedules={schedules.filter((s) => s.vendorId === v.id)}
+                        oneKitchen={!!locationId}
+                        vendor={v.name}
+                        onEdit={can('manager') ? () => setDeliveriesOf(v) : undefined}
+                      />
+                    </TD>
                     <TD className="whitespace-nowrap">
                       {v.lastInvoice ? (
                         formatDate(v.lastInvoice)
@@ -257,7 +344,7 @@ export default function VendorsPage() {
                       )}
                     </TD>
                     <TD className="text-right">
-                      <RowActions className="justify-end">
+                      <RowActions className="flex-nowrap! justify-end">
                         <Button variant="ghost" size="sm" onClick={() => setInvoicesOf(v)}>
                           Invoices
                         </Button>
@@ -288,7 +375,13 @@ export default function VendorsPage() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <Card>
             <h3 className="mb-3 text-sm font-semibold">Catalog size by vendor</h3>
-            {vendors.length === 0 ? (
+            {vendorsFailed ? (
+              <QueryError
+                title="The vendors could not be loaded."
+                error={vendorsError}
+                onRetry={refetchVendors}
+              />
+            ) : vendors.length === 0 ? (
               <EmptyState title="No vendors yet" hint="Add a vendor to see its catalog here." />
             ) : (
               <ul className="divide-y divide-border text-sm">
@@ -305,7 +398,13 @@ export default function VendorsPage() {
           </Card>
           <Card>
             <h3 className="mb-3 text-sm font-semibold">Spend over time</h3>
-            {spend.some((p) => p.total > 0) ? (
+            {spendFailed ? (
+              <QueryError
+                title="The spend over time could not be loaded."
+                error={spendError}
+                onRetry={refetchSpend}
+              />
+            ) : spend.some((p) => p.total > 0) ? (
               <AreaChart
                 data={spend.map((p) => ({ label: formatMonthShort(p.period), value: p.total }))}
                 format="money"
@@ -327,11 +426,10 @@ export default function VendorsPage() {
         open={open}
         onClose={() => setOpen(false)}
         title={editing ? 'Edit Vendor' : 'Add Vendor'}
+        dirty={unsaved}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button onClick={submit} disabled={save.isPending}>
               {editing ? 'Save Vendor' : 'Add Vendor'}
             </Button>
@@ -379,6 +477,20 @@ export default function VendorsPage() {
       </Modal>
 
       <Modal
+        open={deliveriesOf !== null}
+        onClose={() => setDeliveriesOf(null)}
+        title={`Delivery days of ${deliveriesOf?.name ?? 'this vendor'}`}
+      >
+        {deliveriesOf && (
+          <DeliveryDays
+            key={deliveriesOf.id}
+            vendor={deliveriesOf}
+            onClose={() => setDeliveriesOf(null)}
+          />
+        )}
+      </Modal>
+
+      <Modal
         open={invoicesOf !== null}
         onClose={() => setInvoicesOf(null)}
         title={`Invoices from ${invoicesOf?.name ?? 'this vendor'}`}
@@ -391,6 +503,12 @@ export default function VendorsPage() {
       >
         {invoicesOf === null ? null : invoicesLoading ? (
           <p className="text-sm text-text-muted">Loading invoices…</p>
+        ) : invoicesFailed ? (
+          <QueryError
+            title="The invoices could not be loaded."
+            error={invoicesError}
+            onRetry={refetchInvoices}
+          />
         ) : invoices.length === 0 ? (
           <EmptyState
             title="No invoices yet"

@@ -1,10 +1,12 @@
-import type { DocumentType, ExtractionPayload } from './extraction'
+import type { DocumentType, ExtractionPayload, RecipePayload } from './extraction'
 
 /* ===== Extraction accuracy scoring ===== */
 
 export interface FieldScore {
   total: number
   correct: number
+  returned: number
+  invented: number
 }
 
 type Cmp = 'str' | 'num'
@@ -97,7 +99,7 @@ export function scoreExtraction(
   actual: ExtractionPayload | undefined,
 ): FieldScore {
   const spec = SPECS[expected.kind]
-  const score: FieldScore = { total: 0, correct: 0 }
+  const score: FieldScore = { total: 0, correct: 0, returned: 0, invented: 0 }
   const matched = !!actual && actual.kind === expected.kind
   const exp = expected as unknown as Row
   const act = (matched ? actual : {}) as unknown as Row
@@ -132,11 +134,77 @@ export function scoreExtraction(
         if (hit >= 0 && eq(f.cmp, el[f.key], actLines[hit][f.key])) score.correct += 1
       }
     }
+    score.returned += actLines.length
+    score.invented += actLines.length - used.size
   }
 
   return score
 }
 
+const plain = (text: string | undefined) => (text ?? '').trim().toLowerCase()
+
+function flatRecipe(recipe: RecipePayload): RecipePayload {
+  const subs = recipe.subRecipes ?? []
+  const components = new Set(subs.map((sub) => plain(sub.name)))
+  const counted = (unit: string) => (plain(unit) === '' ? 'ea' : unit)
+  const lines = [
+    ...recipe.items.filter((line) => !components.has(plain(line.rawName))),
+    ...subs.flatMap((sub) => sub.items),
+  ]
+  return {
+    kind: 'recipe',
+    name: recipe.name,
+    portions: recipe.portions,
+    yieldQty: recipe.yieldQty,
+    yieldUnit: recipe.yieldUnit,
+    items: lines.map((line) => ({ ...line, unit: counted(line.unit) })),
+  }
+}
+
+function add(into: FieldScore, from: FieldScore) {
+  into.total += from.total
+  into.correct += from.correct
+  into.returned += from.returned
+  into.invented += from.invented
+}
+
+export function scoreRecipeFile(expected: RecipePayload[], actual: RecipePayload[]): FieldScore {
+  const score: FieldScore = { total: 0, correct: 0, returned: 0, invented: 0 }
+  const used = new Set<number>()
+  for (const wanted of expected) {
+    const at = actual.findIndex(
+      (read, i) => !used.has(i) && plain(read.name).startsWith(plain(wanted.name)),
+    )
+    if (at >= 0) used.add(at)
+    const read = at >= 0 ? actual[at] : undefined
+    add(score, scoreExtraction(flatRecipe(wanted), read && flatRecipe(read)))
+    for (const sub of wanted.subRecipes ?? []) {
+      score.total += 1
+      if ((read?.subRecipes ?? []).some((s) => plain(s.name) === plain(sub.name)))
+        score.correct += 1
+    }
+  }
+  actual.forEach((read, i) => {
+    if (used.has(i)) return
+    const lines = flatRecipe(read).items.length
+    score.returned += lines
+    score.invented += lines
+  })
+  return score
+}
+
 export function accuracy(score: FieldScore): number {
   return score.total === 0 ? 1 : score.correct / score.total
+}
+
+export function precision(score: FieldScore): number | null {
+  return score.returned === 0 ? null : (score.returned - score.invented) / score.returned
+}
+
+export function inventionRate(score: FieldScore): number | null {
+  return score.returned === 0 ? null : score.invented / score.returned
+}
+
+export function shown(share: number | null): string {
+  return share === null ? 'n/a' : `${(share * 100).toFixed(1)}%`
 }

@@ -15,9 +15,16 @@ import {
 } from '../../tenancy/tenant-context'
 import { assertCategoryKind, assertReferencesOwned } from '../../tenancy/references'
 import { assertLocationsActive } from '../../rules/locations'
-import { assertServedBy, servedBy, type ServedDish } from '../../rules/menus'
+import {
+  assertServedBy,
+  refuseSalesNameTaken,
+  salesNamesBound,
+  servedBy,
+  type ServedDish,
+} from '../../rules/menus'
 import { assertBuiltHere } from '../../rules/recipes'
 import { dishCost } from '../../costing/costing.core'
+import { costsHereWith, type CostsHere } from '../../costing/costing.service'
 import { roleAtLeast } from '../../common/decorators/roles.decorator'
 import { num, type Numeric } from '../../common/utils/decimal'
 import {
@@ -43,22 +50,33 @@ export const MENU_INCLUDE = {
   },
 } as const
 
-export function toContract(m: {
-  id: string
-  name: string
-  price: Numeric
-  isActive: boolean
-  categoryId: string | null
-  locationId: string | null
-  category: { name: string } | null
-  location: { name: string } | null
-  recipes: {
-    portions: Numeric
-    recipe: { id: string; name: string; totalCost: Numeric; portions: number }
-  }[]
-  onMenus: { menu: { id: string; name: string } }[]
-}) {
-  const cost = dishCost(m.recipes)
+export function toContract(
+  m: {
+    id: string
+    name: string
+    price: Numeric
+    isActive: boolean
+    categoryId: string | null
+    locationId: string | null
+    category: { name: string } | null
+    location: { name: string } | null
+    recipes: {
+      portions: Numeric
+      recipe: { id: string; name: string; totalCost: Numeric; portions: number }
+    }[]
+    onMenus: { menu: { id: string; name: string } }[]
+  },
+  costHere?: CostsHere,
+) {
+  const cost = dishCost(
+    m.recipes.map((r) => ({
+      portions: r.portions,
+      recipe: {
+        totalCost: costHere ? costHere(r.recipe.id, r.recipe.totalCost) : r.recipe.totalCost,
+        portions: r.recipe.portions,
+      },
+    })),
+  )
   return {
     id: m.id,
     name: m.name,
@@ -87,7 +105,8 @@ export class MenuService {
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
       include: MENU_INCLUDE,
     })
-    return rows.map(toContract)
+    const costHere = await costsHereWith(this.prisma.client)
+    return rows.map((row) => toContract(row, costHere))
   }
 
   private async assertNameFree(
@@ -103,12 +122,29 @@ export class MenuService {
     if (taken) refuseTakenInKitchen('on the menu', name, taken.location)
   }
 
+  private async assertNotReadAsAnother(
+    name: string,
+    locationId: string | null,
+    self: string | undefined,
+    db: Pick<Serial, 'menuItemAlias'>,
+  ) {
+    const bound = await salesNamesBound(
+      db,
+      requireTenant().organizationId,
+      [name],
+      locationId,
+      self,
+    )
+    const taken = bound.get(name.trim().toLowerCase())
+    if (taken) refuseSalesNameTaken(taken)
+  }
+
   private async readOne(id: string) {
     const row = await this.prisma.client.menuItem.findUniqueOrThrow({
       where: { id },
       include: MENU_INCLUDE,
     })
-    return toContract(row)
+    return toContract(row, await costsHereWith(this.prisma.client))
   }
 
   async create(dto: CreateMenuItemDto) {
@@ -139,6 +175,7 @@ export class MenuService {
           dto.menuIds,
         )
         await this.assertNameFree(dto.name, dto.locationId ?? null, undefined, tx)
+        await this.assertNotReadAsAnother(dto.name, dto.locationId ?? null, undefined, tx)
         const made = await tx.menuItem.create({
           data: {
             ...data,
@@ -332,22 +369,32 @@ export class MenuService {
     this.assertMayPlace(dto.menuIds)
     const recipesChecked = dto.recipes !== undefined || dto.locationId !== undefined
     const { recipes, menuIds, ...data } = dto
-    const dish = {
-      name: dto.name ?? current.name,
-      locationId: dto.locationId === undefined ? current.locationId : (dto.locationId ?? null),
-    }
     const menusChecked =
       dto.name !== undefined || dto.locationId !== undefined || menuIds !== undefined
     const organizationId = requireTenant().organizationId
     await serialized(
       this.prisma.client,
       [
-        ...nameLock('menu-item', organizationId, dish.name),
+        ...nameLock('menu-item', organizationId, dto.name ?? current.name),
         ...(recipesChecked ? [recipeGraphLock(organizationId)] : []),
         ...(menusChecked ? [menuShapeLock(organizationId)] : []),
-        ...(dto.locationId !== undefined ? [dishPlaceLock(organizationId, id)] : []),
+        dishPlaceLock(organizationId, id),
       ],
       async (tx) => {
+        const now = await tx.menuItem.findUnique({
+          where: { id },
+          select: { name: true, locationId: true },
+        })
+        if (!now || !worksAt(now.locationId))
+          throw new NotFoundException({
+            code: 'MENU_ITEM_NOT_FOUND',
+            message: 'Menu item not found',
+          })
+        assertChangesHere(now.locationId, now.name)
+        const dish = {
+          name: dto.name ?? now.name,
+          locationId: dto.locationId === undefined ? now.locationId : (dto.locationId ?? null),
+        }
         if (dto.locationId !== undefined && dish.locationId !== null)
           await this.assertNamesStillRead(id, dish.locationId, tx)
         if (menusChecked) {
@@ -367,6 +414,7 @@ export class MenuService {
         }
         if (dto.name !== undefined || dto.locationId !== undefined) {
           await this.assertNameFree(dish.name, dish.locationId, id, tx)
+          await this.assertNotReadAsAnother(dish.name, dish.locationId, id, tx)
         }
         try {
           await tx.menuItem.update({ where: { id }, data })

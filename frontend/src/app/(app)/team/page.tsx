@@ -14,6 +14,7 @@ import {
   RowActions,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TextField,
@@ -21,6 +22,8 @@ import {
   THead,
   TR,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
@@ -40,7 +43,13 @@ import { queries } from '@/lib/api/queries'
 const ROLE_OPTIONS = INVITABLE_ROLES.map((r) => ({ value: r, label: ROLE_LABELS[r] ?? r }))
 
 function TeamPage() {
-  const { data: teamMembers = [], isLoading } = useQuery(queries.team())
+  const {
+    data: teamMembers = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.team())
   const { data: locations = [] } = useQuery(queries.locations())
   const invalidate = useInvalidate()
   const toast = useToast()
@@ -62,6 +71,13 @@ function TeamPage() {
   const [email, setEmail] = useState('')
   const [role, setRole] = useState<InvitableRole>('staff')
   const [locationIds, setLocationIds] = useState<string[]>([])
+  const unsavedInvite = useUnsaved(inviteOpen, { email, role, locationIds })
+  const closeInvite = () => {
+    setInviteOpen(false)
+    setEmail('')
+    setRole('staff')
+    setLocationIds([])
+  }
 
   const [inviteLink, setInviteLink] = useState<{ email: string; url: string } | null>(null)
   const [resetLink, setResetLink] = useState<{ email: string; url: string } | null>(null)
@@ -70,6 +86,7 @@ function TeamPage() {
   const [editing, setEditing] = useState<TeamMember | null>(null)
   const [editRole, setEditRole] = useState<InvitableRole>('staff')
   const [editLocations, setEditLocations] = useState<string[]>([])
+  const unsavedEdit = useUnsaved(!!editing, { editRole, editLocations })
 
   const toggle = (list: string[], id: string) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id]
@@ -132,6 +149,11 @@ function TeamPage() {
         toast('success', `Reset link sent to ${m.email}`)
       } else if (delivery.resetUrl) {
         setResetLink({ email: m.email, url: delivery.resetUrl })
+      } else {
+        toast(
+          'danger',
+          `The reset email to ${m.email} could not be sent; try again in a few minutes`
+        )
       }
     },
     onError: (e) => toast('danger', serverMessage(e)),
@@ -206,6 +228,14 @@ function TeamPage() {
         </THead>
         <TBody>
           {isLoading && <TableEmpty colSpan={5}>Loading team…</TableEmpty>}
+          {isLoadingError && (
+            <QueryErrorRow
+              colSpan={5}
+              title="The team could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
+          )}
           {!isLoading &&
             teamMembers.map((m) => (
               <TR key={m.id}>
@@ -309,13 +339,12 @@ function TeamPage() {
 
       <Modal
         open={inviteOpen}
-        onClose={() => setInviteOpen(false)}
+        onClose={closeInvite}
+        dirty={unsavedInvite}
         title="Invite Team Member"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setInviteOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={closeInvite} />
             <Button onClick={sendInvite} disabled={invite.isPending}>
               Send Invite
             </Button>
@@ -358,12 +387,11 @@ function TeamPage() {
       <Modal
         open={!!editing}
         onClose={() => setEditing(null)}
+        dirty={unsavedEdit}
         title={`Edit: ${editing?.name ?? ''}`}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setEditing(null)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setEditing(null)} />
             <Button onClick={saveMember} disabled={memberUpdate.isPending}>
               Save Member
             </Button>

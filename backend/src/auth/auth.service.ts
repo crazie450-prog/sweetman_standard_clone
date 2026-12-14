@@ -12,6 +12,7 @@ import { JwtService, JwtSignOptions } from '@nestjs/jwt'
 import * as argon2 from 'argon2'
 import { createHash, randomBytes } from 'node:crypto'
 import { PrismaService } from '../prisma/prisma.service'
+import { asOrganization, asSystem } from '../tenancy/tenant-context'
 import { MailerService } from '../mailer/mailer.service'
 import type { AppConfig } from '../config/env.validation'
 import type { AccessTokenPayload } from '../tenancy/tenant.middleware'
@@ -69,64 +70,66 @@ export class AuthService {
     },
     userAgent?: string,
   ): Promise<{ user: User; tokens: TokenPair }> {
-    const email = input.email.toLowerCase().trim()
+    return asSystem(async () => {
+      const email = input.email.toLowerCase().trim()
 
-    const taken = () =>
-      new ConflictException({
-        code: 'EMAIL_ALREADY_REGISTERED',
-        message: 'Email already registered',
-      })
-    if (await this.prisma.client.user.findUnique({ where: { email } })) throw taken()
-
-    const slugBase =
-      input.organizationName
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '')
-        .slice(0, 48) || 'org'
-
-    const hashed = await argon2.hash(input.password)
-
-    const open = (slug: string) =>
-      this.prisma.client.$transaction(async (tx) => {
-        const org = await tx.organization.create({
-          data: {
-            name: input.organizationName,
-            slug,
-            ownerName: input.fullName,
-            ownerEmail: email,
-            trialEndsAt: new Date(Date.now() + 14 * 24 * 3600 * 1000),
-          },
+      const taken = () =>
+        new ConflictException({
+          code: 'EMAIL_ALREADY_REGISTERED',
+          message: 'Email already registered',
         })
-        await tx.location.create({
-          data: { organizationId: org.id, name: 'Main', isDefault: true },
-        })
-        return tx.user.create({
-          data: {
-            organizationId: org.id,
-            email,
-            hashedPassword: hashed,
-            fullName: input.fullName,
-            role: 'owner',
-            emailVerified: false,
-          },
-        })
-      })
+      if (await this.prisma.client.user.findUnique({ where: { email } })) throw taken()
 
-    let user: User | undefined
-    for (let attempt = 0; !user; attempt++) {
-      const slug = attempt === 0 ? slugBase : `${slugBase}-${randomBytes(3).toString('hex')}`
-      try {
-        user = await open(slug)
-      } catch (e) {
-        const columns = duplicateColumns(e)
-        if (columns?.some((c) => c === 'email' || c === 'ownerEmail')) throw taken()
-        if (!columns?.includes('slug') || attempt >= SLUG_ATTEMPTS) throw e
+      const slugBase =
+        input.organizationName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48) || 'org'
+
+      const hashed = await argon2.hash(input.password)
+
+      const open = (slug: string) =>
+        this.prisma.client.$transaction(async (tx) => {
+          const org = await tx.organization.create({
+            data: {
+              name: input.organizationName,
+              slug,
+              ownerName: input.fullName,
+              ownerEmail: email,
+              trialEndsAt: new Date(Date.now() + 14 * 24 * 3600 * 1000),
+            },
+          })
+          await tx.location.create({
+            data: { organizationId: org.id, name: 'Main', isDefault: true },
+          })
+          return tx.user.create({
+            data: {
+              organizationId: org.id,
+              email,
+              hashedPassword: hashed,
+              fullName: input.fullName,
+              role: 'owner',
+              emailVerified: false,
+            },
+          })
+        })
+
+      let user: User | undefined
+      for (let attempt = 0; !user; attempt++) {
+        const slug = attempt === 0 ? slugBase : `${slugBase}-${randomBytes(3).toString('hex')}`
+        try {
+          user = await open(slug)
+        } catch (e) {
+          const columns = duplicateColumns(e)
+          if (columns?.some((c) => c === 'email' || c === 'ownerEmail')) throw taken()
+          if (!columns?.includes('slug') || attempt >= SLUG_ATTEMPTS) throw e
+        }
       }
-    }
 
-    const tokens = await this.issueTokens(user, userAgent)
-    return { user, tokens }
+      const tokens = await this.issueTokens(user, userAgent)
+      return { user, tokens }
+    })
   }
 
   // ----------------------------------------------------------------- login
@@ -135,31 +138,33 @@ export class AuthService {
     password: string,
     userAgent?: string,
   ): Promise<{ user: User; tokens: TokenPair }> {
-    const user = await this.prisma.client.user.findUnique({
-      where: { email: email.toLowerCase().trim() },
-    })
-    const generic = new UnauthorizedException({
-      code: 'INVALID_CREDENTIALS',
-      message: 'Invalid email or password',
-    })
-    if (!user || !user.isActive) {
-      await argon2.verify(await this.stranger(), password).catch(() => false)
-      throw generic
-    }
-
-    if (!(await this.knownPassword(user, password))) throw generic
-
-    await this.assertOrganizationActive(user.organizationId)
-
-    const tokens = await this.prisma.client.$transaction(async (tx) => {
-      const { count } = await tx.user.updateMany({
-        where: { id: user.id, hashedPassword: user.hashedPassword, isActive: true },
-        data: { failedLoginAttempts: 0, lockoutUntil: null, lastLoginAt: new Date() },
+    return asSystem(async () => {
+      const user = await this.prisma.client.user.findUnique({
+        where: { email: email.toLowerCase().trim() },
       })
-      if (count === 0) throw generic
-      return this.issueTokens(user, userAgent, tx)
+      const generic = new UnauthorizedException({
+        code: 'INVALID_CREDENTIALS',
+        message: 'Invalid email or password',
+      })
+      if (!user || !user.isActive) {
+        await argon2.verify(await this.stranger(), password).catch(() => false)
+        throw generic
+      }
+
+      if (!(await this.knownPassword(user, password))) throw generic
+
+      await this.assertOrganizationActive(user.organizationId)
+
+      const tokens = await this.prisma.client.$transaction(async (tx) => {
+        const { count } = await tx.user.updateMany({
+          where: { id: user.id, hashedPassword: user.hashedPassword, isActive: true },
+          data: { failedLoginAttempts: 0, lockoutUntil: null, lastLoginAt: new Date() },
+        })
+        if (count === 0) throw generic
+        return this.issueTokens(user, userAgent, tx)
+      })
+      return { user, tokens }
     })
-    return { user, tokens }
   }
 
   private async assertOrganizationActive(organizationId: string): Promise<void> {
@@ -184,57 +189,61 @@ export class AuthService {
   }
 
   async refresh(refreshToken: string, userAgent?: string): Promise<Refreshed> {
-    const invalid = new UnauthorizedException({
-      code: 'REFRESH_TOKEN_INVALID',
-      message: 'Invalid refresh token',
-    })
-    let payload: AccessTokenPayload
-    try {
-      payload = this.jwt.verify<AccessTokenPayload>(refreshToken, {
-        secret: this.config.getOrThrow('JWT_REFRESH_SECRET', { infer: true }),
+    return asSystem(async () => {
+      const invalid = new UnauthorizedException({
+        code: 'REFRESH_TOKEN_INVALID',
+        message: 'Invalid refresh token',
       })
-    } catch {
-      throw invalid
-    }
+      let payload: AccessTokenPayload
+      try {
+        payload = this.jwt.verify<AccessTokenPayload>(refreshToken, {
+          secret: this.config.getOrThrow('JWT_REFRESH_SECRET', { infer: true }),
+        })
+      } catch {
+        throw invalid
+      }
 
-    const user = await this.prisma.client.user.findUnique({
-      where: { id: payload.sub },
-      include: { organization: { select: { isActive: true } } },
+      const user = await this.prisma.client.user.findUnique({
+        where: { id: payload.sub },
+        include: { organization: { select: { isActive: true } } },
+      })
+      if (!user || !user.isActive || !user.organization.isActive) throw invalid
+
+      const presented = this.hashToken(refreshToken)
+      const session = await this.prisma.client.userSession.findFirst({
+        where: { OR: [{ refreshTokenHash: presented }, { previousTokenHash: presented }] },
+      })
+      if (!session || session.userId !== user.id) throw invalid
+
+      const now = Date.now()
+      const reused = session.previousTokenHash === presented
+      const justRotated = reused && now - session.lastUsedAt.getTime() <= ROTATION_GRACE_MS
+      if (session.expiresAt.getTime() <= now || (reused && !justRotated)) {
+        await this.prisma.client.userSession.deleteMany({ where: { id: session.id } })
+        throw invalid
+      }
+      if (justRotated) return { accessToken: this.accessTokenFor(user), refreshToken: null }
+
+      const rotated = await this.rotateTokens(user, userAgent ?? session.userAgent ?? undefined, {
+        id: session.id,
+        presented,
+      })
+      return rotated ?? { accessToken: this.accessTokenFor(user), refreshToken: null }
     })
-    if (!user || !user.isActive || !user.organization.isActive) throw invalid
-
-    const presented = this.hashToken(refreshToken)
-    const session = await this.prisma.client.userSession.findFirst({
-      where: { OR: [{ refreshTokenHash: presented }, { previousTokenHash: presented }] },
-    })
-    if (!session || session.userId !== user.id) throw invalid
-
-    const now = Date.now()
-    const reused = session.previousTokenHash === presented
-    const justRotated = reused && now - session.lastUsedAt.getTime() <= ROTATION_GRACE_MS
-    if (session.expiresAt.getTime() <= now || (reused && !justRotated)) {
-      await this.prisma.client.userSession.deleteMany({ where: { id: session.id } })
-      throw invalid
-    }
-    if (justRotated) return { accessToken: this.accessTokenFor(user), refreshToken: null }
-
-    const rotated = await this.rotateTokens(user, userAgent ?? session.userAgent ?? undefined, {
-      id: session.id,
-      presented,
-    })
-    return rotated ?? { accessToken: this.accessTokenFor(user), refreshToken: null }
   }
 
   // ---------------------------------------------------------------- logout
   async logout(userId: string, refreshToken?: string): Promise<void> {
-    if (!refreshToken) {
-      await this.endAllSessions(userId)
-      return
-    }
-    const { count } = await this.prisma.client.userSession.deleteMany({
-      where: { userId, refreshTokenHash: this.hashToken(refreshToken) },
+    return asSystem(async () => {
+      if (!refreshToken) {
+        await this.endAllSessions(userId)
+        return
+      }
+      const { count } = await this.prisma.client.userSession.deleteMany({
+        where: { userId, refreshTokenHash: this.hashToken(refreshToken) },
+      })
+      if (count === 0) await this.endAllSessions(userId)
     })
-    if (count === 0) await this.endAllSessions(userId)
   }
 
   async endAllSessions(userId: string): Promise<void> {
@@ -242,6 +251,10 @@ export class AuthService {
   }
 
   // -------------------------------------------------------------------- me
+  signedIn(user: User): Promise<AuthedUser> {
+    return asOrganization(user.organizationId, () => this.me(user.id))
+  }
+
   async me(userId: string): Promise<AuthedUser> {
     const user = await this.prisma.client.user.findUniqueOrThrow({
       where: { id: userId },
@@ -386,13 +399,15 @@ export class AuthService {
 
   // ------------------------------------------------------ forgot / reset
   async forgotPassword(email: string): Promise<void> {
-    const user = await this.prisma.client.user.findUnique({
-      where: { email: email.toLowerCase().trim() },
-    })
-    if (!user || !user.isActive) return
+    return asSystem(async () => {
+      const user = await this.prisma.client.user.findUnique({
+        where: { email: email.toLowerCase().trim() },
+      })
+      if (!user || !user.isActive) return
 
-    const token = await this.issueResetToken(user.id)
-    void this.mailer.sendPasswordReset(user.email, token)
+      const token = await this.issueResetToken(user.id)
+      void this.mailer.sendPasswordReset(user.email, token)
+    })
   }
 
   async issueResetToken(userId: string): Promise<string> {
@@ -408,41 +423,43 @@ export class AuthService {
   }
 
   async resetPassword(token: string, password: string): Promise<void> {
-    const user = await this.prisma.client.user.findFirst({
-      where: {
-        passwordResetToken: this.hashToken(token),
-        passwordResetExpires: { gt: new Date() },
-        isActive: true,
-      },
-    })
-    if (!user)
-      throw new UnauthorizedException({
-        code: 'RESET_LINK_INVALID',
-        message: 'Reset link is invalid or expired',
-      })
-
-    const hashedPassword = await argon2.hash(password)
-    await this.prisma.client.$transaction(async (tx) => {
-      const spent = await tx.user.updateMany({
+    return asSystem(async () => {
+      const user = await this.prisma.client.user.findFirst({
         where: {
-          id: user.id,
           passwordResetToken: this.hashToken(token),
           passwordResetExpires: { gt: new Date() },
-        },
-        data: {
-          hashedPassword,
-          passwordResetToken: null,
-          passwordResetExpires: null,
-          failedLoginAttempts: 0,
-          lockoutUntil: null,
+          isActive: true,
         },
       })
-      if (spent.count === 0)
+      if (!user)
         throw new UnauthorizedException({
           code: 'RESET_LINK_INVALID',
           message: 'Reset link is invalid or expired',
         })
-      await tx.userSession.deleteMany({ where: { userId: user.id } })
+
+      const hashedPassword = await argon2.hash(password)
+      await this.prisma.client.$transaction(async (tx) => {
+        const spent = await tx.user.updateMany({
+          where: {
+            id: user.id,
+            passwordResetToken: this.hashToken(token),
+            passwordResetExpires: { gt: new Date() },
+          },
+          data: {
+            hashedPassword,
+            passwordResetToken: null,
+            passwordResetExpires: null,
+            failedLoginAttempts: 0,
+            lockoutUntil: null,
+          },
+        })
+        if (spent.count === 0)
+          throw new UnauthorizedException({
+            code: 'RESET_LINK_INVALID',
+            message: 'Reset link is invalid or expired',
+          })
+        await tx.userSession.deleteMany({ where: { userId: user.id } })
+      })
     })
   }
 

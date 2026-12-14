@@ -37,3 +37,7 @@ export function deliveryPrice(cost: number, received: number, stated = 0): numbe
   const unitPrice = received > 0 ? rate(cost / received) : rate(stated)
   return unitPrice > 0 ? unitPrice : null
 }
+
+export function tooFine(price: number): boolean {
+  return price > 0 && Math.abs(rate(price) - price) / price > 0.005
+}

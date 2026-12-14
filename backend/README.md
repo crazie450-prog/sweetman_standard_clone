@@ -52,7 +52,8 @@ npm run benchmark:extraction                 # scores extraction against the fix
 
 The e2e suites share one seeded database and mutate the same rows, so `test/jest-e2e.json`
 pins one worker. The RLS suite connects as the `nexus_app` role a migration creates; if it
-is missing, run `npx prisma migrate deploy` first. CI
+is missing, run `npx prisma migrate deploy` first. The billing suite signs stand-in events with
+`BILLING_WEBHOOK_SECRET`, which `.env.example` leaves empty: set it to any string first. CI
 ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs the install, `prisma generate`,
 type check, lint and build from a clean checkout; the suites are run here, before a push.
 
@@ -66,8 +67,10 @@ type check, lint and build from a clean checkout; the suites are run here, befor
   RLS is not a claim: `test/rls.e2e-spec.ts` connects as `nexus_app`, a role that does
   **not** own the tables, so the policies actually apply to it, and shows that without
   `app.current_org` nothing is visible, with it only one organization is, and a write
-  aimed at another tenant is rejected by the database itself. That role is what any
-  connection *around* the application gets: analytics, a migration script, a manual
+  aimed at another tenant is rejected by the database itself. The application's own tenant
+  traffic runs on that role too (`DATABASE_URL`), with the organization set on every
+  transaction; `DATABASE_SYSTEM_URL` carries only work with no tenant yet and migrations. That
+  role is also what any connection *around* the application gets: analytics, a migration script, a manual
   `psql`. The application keeps its own scope from layers 1 and 2.
   The classification lists in `src/tenancy/tenant.extension.ts` are explicit, and
   `tenant-coverage.spec.ts` reads the schema and fails until every model is on one of them.

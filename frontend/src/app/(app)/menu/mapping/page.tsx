@@ -7,6 +7,7 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   SelectField,
@@ -18,6 +19,7 @@ import {
   TR,
   TextField,
   useToast,
+  ModalCancel,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { documentsService, type MenuItemAlias } from '@/lib/api/services'
@@ -26,11 +28,18 @@ import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
+import { differs } from '@/lib/utils/differs'
 
 const EMPTY = { rawName: '', menuItemId: '' }
 
 function SalesMappingPage() {
-  const { data: aliases = [], isLoading } = useQuery(queries.menuItemAliases())
+  const {
+    data: aliases = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.menuItemAliases())
   const { data: menuItems = [] } = useQuery(queries.menuItems())
   const invalidate = useInvalidate()
   const { can, changesHere } = useCurrentUser()
@@ -115,7 +124,11 @@ function SalesMappingPage() {
 
       {isLoading && <p className="text-sm text-text-muted">Loading…</p>}
 
-      {!isLoading && aliases.length === 0 && (
+      {isLoadingError && (
+        <QueryError title="The dish names could not be loaded." error={error} onRetry={refetch} />
+      )}
+
+      {!isLoading && !isLoadingError && aliases.length === 0 && (
         <EmptyState
           title="No dish names recorded"
           hint="A sales file naming a dish differently adds itself here the first time it is confirmed. Add one ahead of time when you already know the wording."
@@ -181,7 +194,15 @@ function SalesMappingPage() {
         </>
       )}
 
-      <Modal open={open} onClose={() => setOpen(false)} title="Add Name">
+      <Modal
+        open={open}
+        onClose={() => {
+          setOpen(false)
+          setForm(EMPTY)
+        }}
+        title="Add Name"
+        dirty={differs(form, EMPTY)}
+      >
         <div className="grid gap-4">
           <TextField
             label="Name in sales files"
@@ -198,9 +219,7 @@ function SalesMappingPage() {
             options={optionsFor(activeLocationId || null)}
           />
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button variant="primary" onClick={submit} disabled={adding.isPending}>
               {adding.isPending ? 'Saving…' : 'Save'}
             </Button>

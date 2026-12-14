@@ -1,6 +1,7 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
+import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger'
 import { Type } from 'class-transformer'
 import {
+  ArrayMaxSize,
   ArrayMinSize,
   ArrayUnique,
   IsArray,
@@ -17,10 +18,19 @@ import {
 import { Quantity } from '../../../common/validation/numeric'
 import { PageQuery } from '../../../common/dto/pagination.dto'
 import { DAYS_MAX, DAYS_MIN, HORIZON_MAX, HORIZON_MIN } from '../../../costing/consumption'
-import { DAYS_DEFAULT, HORIZON_DEFAULT } from '../purchasing.service'
+
+/** Days to cover for a vendor whose delivery days are not set at the location. */
+export const HORIZON_DEFAULT = 7
+
+const STATUSES = ['draft', 'approved', 'delivered', 'cancelled'] as const
 
 export class RecommendationsQuery {
-  @ApiPropertyOptional({ minimum: DAYS_MIN, maximum: DAYS_MAX, default: DAYS_DEFAULT })
+  @ApiPropertyOptional({
+    minimum: DAYS_MIN,
+    maximum: DAYS_MAX,
+    description:
+      'Days of history to calculate on the spot; left out, the forecast kept for today is used, from the last 28 days',
+  })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -28,7 +38,12 @@ export class RecommendationsQuery {
   @Max(DAYS_MAX)
   days?: number
 
-  @ApiPropertyOptional({ minimum: HORIZON_MIN, maximum: HORIZON_MAX, default: HORIZON_DEFAULT })
+  @ApiPropertyOptional({
+    minimum: HORIZON_MIN,
+    maximum: HORIZON_MAX,
+    default: HORIZON_DEFAULT,
+    description: 'Days to cover for a vendor with no delivery schedule at the location',
+  })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -66,6 +81,19 @@ export class CreateDraftDto extends RecommendationsQuery {
   note?: string
 }
 
+export class ApproveDto extends OmitType(CreateDraftDto, ['note']) {}
+
+export class ItemsDto {
+  @ApiProperty({ type: [String] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(500)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @IsNotEmpty({ each: true })
+  ingredientIds!: string[]
+}
+
 export class UpdateDraftDto {
   @ApiPropertyOptional({ type: [DraftLineDto] })
   @IsOptional()
@@ -85,8 +113,8 @@ export class UpdateDraftDto {
 }
 
 export class DraftsQuery extends PageQuery {
-  @ApiPropertyOptional({ enum: ['draft', 'approved'], description: 'Only orders in this state' })
+  @ApiPropertyOptional({ enum: STATUSES, description: 'Only orders in this state' })
   @IsOptional()
-  @IsIn(['draft', 'approved'])
-  status?: 'draft' | 'approved'
+  @IsIn(STATUSES)
+  status?: (typeof STATUSES)[number]
 }

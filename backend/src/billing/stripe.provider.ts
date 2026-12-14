@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common'
+import { BadGatewayException, BadRequestException, Logger } from '@nestjs/common'
 import Stripe from 'stripe'
 import {
   isPaidPlan,
@@ -55,6 +55,12 @@ function subscriptionPeriodEnd(sub: Stripe.Subscription): Date | null {
   return 'current_period_end' in sub ? secondsToDate(sub.current_period_end) : null
 }
 
+function subscriptionEnd(sub: Stripe.Subscription): Date | null {
+  return (
+    secondsToDate(sub.cancel_at) ?? (sub.cancel_at_period_end ? subscriptionPeriodEnd(sub) : null)
+  )
+}
+
 function invoiceSubscription(invoice: Stripe.Invoice): string | null {
   const viaParent = idOf(invoice.parent?.subscription_details?.subscription)
   if (viaParent) return viaParent
@@ -103,6 +109,7 @@ export function mapStripeEvent(
         planId: planFromPrice(prices, item?.price?.id),
         status: deleted ? 'canceled' : stripeStatus(sub.status),
         currentPeriodEnd: subscriptionPeriodEnd(sub),
+        endsAt: deleted ? null : subscriptionEnd(sub),
         quantity: item?.quantity ?? null,
       }
     }
@@ -126,13 +133,45 @@ export function mapStripeEvent(
 
 export class StripeBillingProvider implements BillingProvider {
   readonly name = 'stripe' as const
+  private readonly log = new Logger('Stripe')
   private readonly stripe: Stripe
 
   constructor(private readonly config: StripeConfig) {
-    this.stripe = new Stripe(config.secretKey)
+    this.stripe = new Stripe(config.secretKey, { timeout: 7_000, maxNetworkRetries: 1 })
   }
 
-  async createCheckout(request: CheckoutRequest) {
+  /** What Stripe refused goes to the log; the person is told that nothing changed. */
+  private async asked<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call()
+    } catch (error) {
+      if (!(error instanceof Stripe.errors.StripeError)) throw error
+      this.log.error(`${error.type} ${error.code ?? ''} (${error.requestId}): ${error.message}`)
+      throw new BadGatewayException({
+        code: 'BILLING_PROVIDER_FAILED',
+        message:
+          'The payment provider did not complete the request, and nothing was charged or changed; try again in a few minutes',
+      })
+    }
+  }
+
+  createCheckout(request: CheckoutRequest) {
+    return this.asked(() => this.openCheckout(request))
+  }
+
+  createPortal(request: PortalRequest) {
+    return this.asked(() => this.openPortal(request))
+  }
+
+  setQuantity(subscriptionId: string, quantity: number): Promise<void> {
+    return this.asked(() => this.writeQuantity(subscriptionId, quantity))
+  }
+
+  changePlan(subscriptionId: string, planId: PaidPlanId): Promise<void> {
+    return this.asked(() => this.writePlan(subscriptionId, planId))
+  }
+
+  private async openCheckout(request: CheckoutRequest) {
     const price = this.config.prices[request.planId]
     if (!price) {
       throw new BadRequestException({
@@ -167,7 +206,7 @@ export class StripeBillingProvider implements BillingProvider {
     return { url: session.url, customerId }
   }
 
-  async createPortal(request: PortalRequest) {
+  private async openPortal(request: PortalRequest) {
     if (!request.customerId) {
       throw new BadRequestException({
         code: 'BILLING_CUSTOMER_MISSING',
@@ -192,7 +231,7 @@ export class StripeBillingProvider implements BillingProvider {
     return mapStripeEvent(event, this.config.prices)
   }
 
-  async setQuantity(subscriptionId: string, quantity: number): Promise<void> {
+  private async writeQuantity(subscriptionId: string, quantity: number): Promise<void> {
     const sub = await this.stripe.subscriptions.retrieve(subscriptionId)
     const item = sub.items.data[0]
     if (!item) return
@@ -202,7 +241,7 @@ export class StripeBillingProvider implements BillingProvider {
     })
   }
 
-  async changePlan(subscriptionId: string, planId: PaidPlanId): Promise<void> {
+  private async writePlan(subscriptionId: string, planId: PaidPlanId): Promise<void> {
     const price = this.config.prices[planId]
     if (!price)
       throw new BadRequestException({

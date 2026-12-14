@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -20,8 +21,10 @@ import { roleAtLeast } from '../../common/decorators/roles.decorator'
 import { money, num, type Numeric } from '../../common/utils/decimal'
 import { activeReached, LocationRollup } from './rollup'
 import { CostingService, conversionRules } from '../../costing/costing.service'
+import { assertCatalogued } from '../../rules/units'
 import { bridgedConversion, dimensionOf, isConvertible, normalizeUnit } from '../../costing/units'
-import { costHere, locationSelect, settingsHere, vendorHere } from './pricing'
+import { costHere, locationSelect, settingsHere, tooFine, vendorHere } from './pricing'
+import { anyOf, spellings } from '../documents/names'
 import { CreateIngredientDto, UpdateIngredientDto } from './dto/ingredients.dto'
 
 export function toContract(i: {
@@ -113,8 +116,9 @@ function definedOnly<T extends object>(fields: T): Partial<T> {
 export function stillHeld(locationId: string | null) {
   const reach = reachedLocations()
   if (locationId) return { stock: { some: { locationId, onHand: { gt: 0 } } } }
-  if (reach) return { stock: { some: { locationId: { in: reach }, onHand: { gt: 0 } } } }
-  return { OR: [{ onHand: { gt: 0 } }, { stock: { some: { onHand: { gt: 0 } } } }] }
+  return {
+    stock: { some: { ...reachedOnly(reach), location: { isActive: true }, onHand: { gt: 0 } } },
+  }
 }
 
 function reachedOnly(reach: string[] | null) {
@@ -240,7 +244,8 @@ export class IngredientsService {
 
   async create(dto: CreateIngredientDto) {
     const ctx = requireTenant()
-    this.assertCatalogued(dto.unit)
+    assertCatalogued(dto.unit)
+    this.assertPriceKept(dto.costPerUnit, dto.unit)
     await this.assertRefs(dto)
     const { onHand, vendorSku, ...shared } = dto
     if (onHand && !ctx.locationId) {
@@ -255,6 +260,7 @@ export class IngredientsService {
       nameLock('ingredient', ctx.organizationId, dto.name),
       async (tx) => {
         await this.assertNameFree(dto.name, undefined, tx)
+        await this.assertNotReadAsAnother(dto.name, undefined, tx)
         const ingredient = await tx.ingredient.create({
           data: { ...shared, organizationId: ctx.organizationId },
         })
@@ -343,6 +349,7 @@ export class IngredientsService {
     if (!existing)
       throw new NotFoundException({ code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found' })
     await this.assertRefs(dto, vendorHere(existing))
+    this.assertPriceKept(dto.costPerUnit, dto.unit ?? existing.unit)
     if (!ctx.locationId && Object.keys(perLocation).length > 0 && !changesHere(null)) {
       throw new ForbiddenException({
         code: 'LOCATION_REQUIRED',
@@ -354,16 +361,30 @@ export class IngredientsService {
     const priceMoved =
       dto.costPerUnit !== undefined && Math.abs(dto.costPerUnit - costHere(existing)) > 1e-9
 
+    const perUnit = dto.costPerUnit !== undefined || dto.reorderLevel !== undefined
     let relabelled: string[] = []
     const recost = await serialized(
       this.prisma.client,
       [
         ...nameLock('ingredient', ctx.organizationId, dto.name),
-        ...(unitChanges ? [unitRulesLock(ctx.organizationId)] : []),
+        ...(unitChanges || perUnit ? [unitRulesLock(ctx.organizationId)] : []),
       ],
       async (tx) => {
         if (unitChanges) relabelled = await this.rebase(id, dto.unit!, tx)
+        else if (perUnit) {
+          const now = await tx.ingredient.findUniqueOrThrow({
+            where: { id },
+            select: { unit: true },
+          })
+          if (now.unit !== existing.unit) {
+            throw new ConflictException({
+              code: 'INGREDIENT_UNIT_CHANGED',
+              message: `${existing.name} is now counted in ${now.unit}, changed while this edit was being saved; check the price and reorder level in ${now.unit} and save again`,
+            })
+          }
+        }
         await this.assertNameFree(dto.name, id, tx)
+        await this.assertNotReadAsAnother(dto.name, id, tx)
         if (Object.keys(shared).length > 0) {
           await tx.ingredient.update({ where: { id }, data: shared })
         }
@@ -424,48 +445,57 @@ export class IngredientsService {
   }
 
   async remove(id: string) {
-    const ingredient = await this.prisma.client.ingredient.findUnique({
-      where: { id },
-      select: { id: true, onHand: true },
-    })
-    if (!ingredient)
-      throw new NotFoundException({ code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found' })
-    const records = Object.entries(await this.records(id)).filter(
-      ([what]) => what !== 'conversions',
-    )
-    if (records.some(([, n]) => n > 0) || num(ingredient.onHand) !== 0) {
-      throw new BadRequestException({
-        code: 'INGREDIENT_IN_USE',
-        message:
-          'Ingredient has stock, recipes or history on record and cannot be deleted; archive it instead',
+    const ctx = requireTenant()
+    await serialized(this.prisma.client, unitRulesLock(ctx.organizationId), async (tx) => {
+      const ingredient = await tx.ingredient.findUnique({
+        where: { id },
+        select: { id: true, onHand: true },
       })
-    }
-    try {
-      await this.prisma.client.ingredient.delete({ where: { id } })
-    } catch (e) {
-      const code = (e as { code?: string }).code
-      if (code === 'P2003') {
+      if (!ingredient)
+        throw new NotFoundException({
+          code: 'INGREDIENT_NOT_FOUND',
+          message: 'Ingredient not found',
+        })
+      const records = Object.entries(await this.records(id, tx)).filter(
+        ([what]) => what !== 'conversions',
+      )
+      if (records.some(([, n]) => n > 0) || num(ingredient.onHand) !== 0) {
         throw new BadRequestException({
           code: 'INGREDIENT_IN_USE',
-          message: 'Ingredient is used elsewhere and cannot be deleted; archive it instead',
+          message:
+            'Ingredient has stock, recipes or history on record and cannot be deleted; archive it instead',
         })
       }
-      throw new NotFoundException({ code: 'INGREDIENT_NOT_FOUND', message: 'Ingredient not found' })
-    }
+      try {
+        await tx.ingredient.delete({ where: { id } })
+      } catch (e) {
+        const code = (e as { code?: string }).code
+        if (code === 'P2003') {
+          throw new BadRequestException({
+            code: 'INGREDIENT_IN_USE',
+            message: 'Ingredient is used elsewhere and cannot be deleted; archive it instead',
+          })
+        }
+        throw new NotFoundException({
+          code: 'INGREDIENT_NOT_FOUND',
+          message: 'Ingredient not found',
+        })
+      }
+    })
     return { ok: true }
   }
 
-  private assertCatalogued(unit: string) {
-    if (dimensionOf(unit) === null) {
+  private assertPriceKept(price: number | undefined, unit: string) {
+    if (price !== undefined && tooFine(price)) {
       throw new BadRequestException({
-        code: 'UNIT_NOT_IN_CATALOGUE',
-        message: `${unit} is not a unit the catalogue offers; choose a unit from the list`,
+        code: 'PRICE_TOO_FINE',
+        message: `A price of ${price} per ${unit} would be too small to keep exactly; price the ingredient in a larger unit`,
       })
     }
   }
 
   private async rebase(id: string, unit: string, db: Serial): Promise<string[]> {
-    this.assertCatalogued(unit)
+    assertCatalogued(unit)
     const ingredient = await db.ingredient.findUniqueOrThrow({
       where: { id },
       select: { name: true, unit: true, onHand: true, costPerUnit: true },
@@ -476,7 +506,7 @@ export class IngredientsService {
     return acrossLocations(async () => {
       const lines = await db.recipeIngredient.findMany({
         where: { ingredientId: id },
-        select: { id: true, unit: true, recipe: { select: { name: true } } },
+        select: { id: true, unit: true, recipeId: true, recipe: { select: { name: true } } },
       })
       if (dimensionOf(ingredient.unit) === null) {
         const old = normalizeUnit(ingredient.unit)
@@ -488,7 +518,8 @@ export class IngredientsService {
         return [...new Set(written.map((line) => line.recipe.name))].sort()
       }
 
-      const rules = (await conversionRules(db))(id)
+      const rulesFor = await conversionRules(db)
+      const rules = rulesFor(id)
       const factor = bridgedConversion(1, ingredient.unit, unit, rules)
       if (factor === null) {
         throw new BadRequestException({
@@ -496,7 +527,9 @@ export class IngredientsService {
           message: `${ingredient.name} is counted in ${ingredient.unit}, and nothing converts it to ${unit}; record a unit conversion first, or create a new ingredient in ${unit}`,
         })
       }
-      const stranded = lines.filter((line) => !isConvertible(line.unit, unit, rules))
+      const stranded = lines.filter(
+        (line) => !isConvertible(line.unit, unit, rulesFor(id, line.recipeId)),
+      )
       if (stranded.length > 0) {
         throw new BadRequestException({
           code: 'INGREDIENT_UNIT_UNREACHED',
@@ -512,11 +545,7 @@ export class IngredientsService {
           })
         ).map((s) => num(s.costPerUnit)),
       ]
-      const lost = prices.some((price) => {
-        const exact = price / factor
-        return exact > 0 && Math.abs(Math.round(exact * 10_000) / 10_000 - exact) / exact > 0.005
-      })
-      if (lost) {
+      if (prices.some((price) => tooFine(price / factor))) {
         throw new BadRequestException({
           code: 'PRICE_TOO_FINE',
           message: `A price per ${unit} of ${ingredient.name} would be too small to keep exactly; keep a larger unit`,
@@ -559,6 +588,28 @@ export class IngredientsService {
       select: { name: true },
     })
     if (taken) refuseTaken('ingredient', taken.name)
+  }
+
+  private async assertNotReadAsAnother(
+    name: string | undefined,
+    self: string | undefined,
+    db: Pick<Serial, 'ingredientAlias'>,
+  ) {
+    if (name === undefined) return
+    const bound = await db.ingredientAlias.findFirst({
+      where: {
+        rawName: anyOf(spellings(name)),
+        ingredientId: self === undefined ? { not: null } : { notIn: [self] },
+      },
+      orderBy: { rawName: 'asc' },
+      select: { rawName: true, ingredient: { select: { name: true } } },
+    })
+    if (bound?.ingredient) {
+      throw new ConflictException({
+        code: 'NAME_IS_ALIAS',
+        message: `${bound.rawName} is recorded as another name for ${bound.ingredient.name}, and a document naming it would read as this ingredient instead; remove it from Ingredient Mapping first, or choose another name`,
+      })
+    }
   }
 
   private async records(id: string, db: Pick<Serial, 'ingredient'> = this.prisma.client) {

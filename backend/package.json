@@ -2,7 +2,7 @@
   "name": "@nexus/backend",
   "version": "0.1.0",
   "private": true,
-  "description": "Nexus Restaurant Management Platform — NestJS API",
+  "description": "Nexus Restaurant Management Platform \u2014 NestJS API",
   "license": "UNLICENSED",
   "type": "commonjs",
   "scripts": {
@@ -53,7 +53,7 @@
     "prisma": "^7.9.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
-    "sharp": "^0.34.5",
+    "sharp": "^0.35.6",
     "stripe": "^22.6.2",
     "word-extractor": "^1.0.4",
     "zod": "^4.4.3"
@@ -96,8 +96,16 @@
     ],
     "coverageDirectory": "../coverage",
     "testEnvironment": "node",
+    "setupFiles": [
+      "dotenv/config"
+    ],
     "moduleNameMapper": {
       "^src/(.*)$": "<rootDir>/$1"
     }
+  },
+  "overrides": {
+    "effect": "3.22.6",
+    "unzipper": "0.12.5",
+    "uuid": "11.1.1"
   }
 }

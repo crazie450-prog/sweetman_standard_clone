@@ -1,5 +1,5 @@
 import Stripe from 'stripe'
-import { BadRequestException } from '@nestjs/common'
+import { BadGatewayException, BadRequestException } from '@nestjs/common'
 import { WebhookRejected } from './billing.provider'
 import { signStubEvent, StubBillingProvider } from './stub.provider'
 import { mapStripeEvent, StripeBillingProvider, stripeStatus } from './stripe.provider'
@@ -298,6 +298,34 @@ describe('Stripe events in the shape an account on an API version before 2025-03
   })
 })
 
+describe('a subscription canceled for a later day', () => {
+  const prices = { starter: 'price_starter' }
+  const updated = (sub: object) =>
+    mapStripeEvent(
+      {
+        id: 'evt_ends',
+        created: 1789990000,
+        type: 'customer.subscription.updated',
+        data: {
+          object: {
+            id: 'sub_9',
+            customer: 'cus_9',
+            status: 'active',
+            items: { data: [{ price: { id: 'price_starter' }, current_period_end: 1790000000 }] },
+            ...sub,
+          },
+        },
+      } as never,
+      prices,
+    ).endsAt?.getTime()
+
+  it('says when it stops, however the portal wrote it down, and nothing while it renews', () => {
+    expect(updated({ cancel_at_period_end: true, cancel_at: null })).toBe(1790000000 * 1000)
+    expect(updated({ cancel_at_period_end: false, cancel_at: 1795000000 })).toBe(1795000000 * 1000)
+    expect(updated({ cancel_at_period_end: false, cancel_at: null })).toBeUndefined()
+  })
+})
+
 describe('stripeStatus', () => {
   it('reads every Stripe subscription status as one of the four the product knows', () => {
     expect(stripeStatus('trialing')).toBe('trial')
@@ -441,6 +469,26 @@ describe('StripeBillingProvider, against a client that records what it is asked'
     const empty = build({ items: { data: [] }, metadata: {} })
     await empty.provider.setQuantity('sub_1', 4)
     expect(empty.client.subscriptions.update).not.toHaveBeenCalled()
+  })
+
+  it('answers a Stripe failure with a sentence, keeping what Stripe said for the log', async () => {
+    const { provider, client } = build(withItem)
+    const said: string[] = []
+    ;(provider as unknown as { log: { error: (m: string) => void } }).log.error = (m) =>
+      said.push(m)
+    client.billingPortal.sessions.create.mockRejectedValueOnce(
+      new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        message: 'No configuration provided',
+      }),
+    )
+    const refused = provider.createPortal({ customerId: 'cus_1', returnUrl: 'https://app' })
+    await expect(refused).rejects.toBeInstanceOf(BadGatewayException)
+    await expect(refused).rejects.toThrow(/nothing was charged/)
+    expect(said.join()).toMatch(/No configuration provided/)
+    expect(JSON.stringify(await refused.catch((e: Error) => e.message))).not.toMatch(
+      /configuration/,
+    )
   })
 
   it('changes the plan on the existing item, keeping what the subscription already carried', async () => {

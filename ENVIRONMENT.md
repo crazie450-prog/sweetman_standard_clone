@@ -35,7 +35,9 @@ Three rules hold that principle in place:
 
 | Variable | Required | Default | What it does | How to check |
 |---|---|---|---|---|
-| `DATABASE_URL` | **yes** | — | PostgreSQL connection string, one path segment: `postgresql://user:password@host:5432/nexus`. Read by the application and by `prisma migrate deploy` on start. | `GET /health` answers `database: up`. |
+| `DATABASE_URL` | **yes** | — | PostgreSQL connection string for tenant traffic, one path segment: `postgresql://nexus_app:password@host:5432/nexus`. The role must **not** own the tables and must not bypass row-level security: the application sets the organization on every transaction and the database refuses every other organization's rows. | `GET /health` answers `database: up`; signed in, one organization reads only its own rows. |
+| `DATABASE_SYSTEM_URL` | **yes** | — | PostgreSQL connection string for work that has no tenant yet: sign-in, sign-up, refresh, invitations and password reset by token, the billing webhook, the document worker's first read, platform administration, `prisma migrate deploy` on start and the seed. The role must bypass row-level security: the table owner with `BYPASSRLS`, or a superuser. | Sign-in works; the container starts after its migrations. |
+| `DATABASE_POOL_MAX` | no | `20` | Connections each API process keeps open to `DATABASE_URL`. The number of API tasks times this value, plus 10 for `DATABASE_SYSTEM_URL` per task, must stay under the database's `max_connections`. | The API answers; under load requests wait for a free connection. |
 | `REDIS_URL` | **yes** | — | Redis for the document-processing queue: `redis://host:6379`, with a password as `redis://:password@host:6379`. | Upload a document; it reaches *Requires review*. Validation checks only that the value is a URL, so an unreachable Redis is **not** reported by `/health`. |
 
 ### Authentication and CORS
@@ -65,11 +67,9 @@ Three rules hold that principle in place:
 
 | Variable | Required | Default | What it does | How to check |
 |---|---|---|---|---|
-| `DOCUMENT_EXTRACTOR` | no | `stub` | `stub`: a deterministic stand-in that calls no external service; spreadsheets (sales and invoice tables) are parsed locally in every mode, and a PDF or image answers with sample values so the review flow can be shown without a key. `gemini` (or `ai`, its earlier name): PDFs, images and Word files go to Gemini. `claude`: the same files go to Claude. `pair`: Gemini reads each file twice, a cheap model writes a draft and a stronger one answers only with corrections; when the check fails the draft is kept and the log says why. | With a model, an uploaded PDF invoice reaches review with its own vendor and lines, not the sample ones. |
+| `DOCUMENT_EXTRACTOR` | no | `stub` | `stub`: a deterministic stand-in that calls no external service; spreadsheets (sales and invoice tables) are parsed locally in every mode, and a PDF or image answers with sample values so the review flow can be shown without a key. `gemini` (or `ai`, its earlier name): PDFs, images and Word files go to Gemini. `claude`: the same files go to Claude. Any other value, `pair` included, stops the API at start with the values it takes. With a model, a PDF holding photos is sent as its photos (beside the PDF when it also has text) when poppler-utils is installed, which the API image does; without it the PDF is sent whole and the log says so once per file. | With a model, an uploaded PDF invoice reaches review with its own vendor and lines, not the sample ones. |
 | `GEMINI_API_KEY` | with `gemini` | empty | The Gemini API key. With `gemini` and no key the API does not start. | Same. |
-| `GEMINI_MODEL` | no | `gemini-flash-lite-latest` | The model name sent to Gemini. | — |
-| `GEMINI_DRAFT_MODEL` | no | `gemini-3.5-flash-lite` | With `pair`, the model that writes the draft. Uses `GEMINI_API_KEY`. | |
-| `GEMINI_REVIEW_MODEL` | no | `gemini-3.8-flash` | With `pair`, the model that checks the draft against the file. | A warning in the API log names it when a check fails. |
+| `GEMINI_MODEL` | no | `gemini-3.8-flash` | The versioned Gemini model the documents are sent to, asked to think at a low level. An alias (anything ending in `-latest`, or a name with no version number such as `gemini-pro`) stops the API at start, so a provider update cannot change the reading unannounced. | An alias stops the API at start and names `GEMINI_MODEL`. |
 | `ANTHROPIC_API_KEY` | with `claude` | empty | The Anthropic API key. With `claude` and no key the API does not start. | Same. |
 | `ANTHROPIC_MODEL` | no | `claude-opus-5-5` | The Claude model the documents are sent to. | — |
 | `ANTHROPIC_EFFORT` | no | `low` | How much effort Claude spends on a document: `low`, `medium` or `high`. Higher reads harder layouts more carefully, more slowly and at a higher cost. | Any other value stops the API at start. |

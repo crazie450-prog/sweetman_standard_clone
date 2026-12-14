@@ -45,7 +45,8 @@ async function request<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
-  retried = false
+  retried = false,
+  read: (res: Response) => Promise<unknown> = (res) => res.json()
 ): Promise<T> {
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData
   const headers: Record<string, string> = {}
@@ -63,7 +64,7 @@ async function request<T>(
   const isAuthCall = path.startsWith('/api/auth/')
 
   if (res.status === 401 && !retried && !isAuthCall && (await refreshSession())) {
-    return request<T>(method, path, body, true)
+    return request<T>(method, path, body, true, read)
   }
 
   if (!res.ok) {
@@ -71,7 +72,7 @@ async function request<T>(
     const code = errorOf(errBody)?.code
     if (res.status === 403 && locationId && code && OUT_OF_REACH.has(code)) {
       if (getActiveLocationId() === locationId) setActiveLocationId('')
-      return request<T>(method, path, body, retried)
+      return request<T>(method, path, body, retried, read)
     }
     if (res.status === 401 && !isAuthCall && typeof window !== 'undefined') {
       window.location.href = '/login'
@@ -80,12 +81,12 @@ async function request<T>(
   }
 
   if (res.status === 204) return undefined as T
-  const data = await res.json()
-  return data as T
+  return (await read(res)) as T
 }
 
 export const api = {
   get: <T>(path: string) => request<T>('GET', path),
+  file: (path: string) => request<Blob>('GET', path, undefined, false, (res) => res.blob()),
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
   postForm: <T>(path: string, form: FormData) => request<T>('POST', path, form),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),

@@ -54,6 +54,9 @@ export type VendorProduct = {
   ingredientId: string | null
   ingredientName: string | null
   ingredientUnit: string | null
+  packName: string | null
+  packSize: number | null
+  packUnit: string | null
   lastPrice: number | null
   lastReceived: string | null
 }
@@ -63,7 +66,22 @@ export type VendorProductInput = {
   vendorId: string
   sku?: string
   ingredientId?: string | null
+  packName?: string | null
+  packSize?: number | null
+  packUnit?: string | null
   isActive?: boolean
+}
+
+export type DeliveryScheduleInput = {
+  weekdays: number[]
+  everyWeeks: number
+  weekOf: string
+}
+
+export type DeliverySchedule = DeliveryScheduleInput & {
+  vendorId: string
+  locationId: string
+  nextDelivery: string | null
 }
 
 export type VendorInput = {

@@ -1,3 +1,4 @@
+import { modelReading } from '../documents/model-reading'
 import {
   BadRequestException,
   ConflictException,
@@ -65,7 +66,11 @@ export class AdminService {
 
   /* ===== Organizations ===== */
 
-  async organizations(query: AdminOrganizationsQuery) {
+  organizations(query: AdminOrganizationsQuery) {
+    return withPlatformScope(() => this.listOrganizations(query))
+  }
+
+  private async listOrganizations(query: AdminOrganizationsQuery) {
     const q = query.q?.trim()
     const where: Prisma.OrganizationWhereInput = {
       ...(query.status ? { subscriptionStatus: query.status } : {}),
@@ -298,7 +303,7 @@ export class AdminService {
     const emailDelivered = await this.mailer.sendPasswordReset(user.email, token)
     return {
       emailDelivered,
-      resetUrl: emailDelivered ? null : this.mailer.passwordResetUrl(token),
+      resetUrl: this.mailer.resetLinkForCaller(token, emailDelivered),
     }
   }
 
@@ -394,6 +399,7 @@ export class AdminService {
       duration: seconds(doc),
       attempts: doc.jobId ? await this.documentsQueue.jobInfo(doc.jobId) : null,
       versions: doc.extractions.length,
+      reading: modelReading(doc.extractions),
       payload,
       unresolved: await this.documents.unresolvedNames(doc.organizationId, payload, doc.locationId),
       ingredients,

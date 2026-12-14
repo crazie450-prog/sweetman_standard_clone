@@ -10,6 +10,7 @@ import {
   SelectField,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TextField,
@@ -22,6 +23,8 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { productionService } from '@/lib/api/services'
@@ -39,7 +42,13 @@ export default function ProductionPage() {
   const { can, user } = useCurrentUser()
   const locationId = useActiveLocationId()
   const [offset, setOffset] = usePageOffset()
-  const { data: page } = useQuery(queries.production({ offset, limit: PAGE_SIZE }))
+  const {
+    data: page,
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.production({ offset, limit: PAGE_SIZE }))
   const { data: summary } = useQuery(queries.productionSummary())
   const batches = page?.data ?? []
   const { data: recipes = [] } = useQuery(queries.recipes())
@@ -51,6 +60,15 @@ export default function ProductionPage() {
   const day = useRestaurantDay()
   const [date, setDate] = useState('')
   const [madeBy, setMadeBy] = useState('')
+  const unsaved = useUnsaved(open, { recipeId, qty, unit, date, madeBy })
+  const close = () => {
+    setOpen(false)
+    setRecipeId('')
+    setQty('')
+    setUnit('portion')
+    setDate('')
+    setMadeBy('')
+  }
   const chosen = recipes.find((r) => r.id === recipeId)
 
   const recording = useMutation({
@@ -146,8 +164,19 @@ export default function ProductionPage() {
           </TR>
         </THead>
         <TBody>
-          {batches.length === 0 && (
-            <TableEmpty colSpan={5}>No production batches recorded yet.</TableEmpty>
+          {isLoading ? (
+            <TableEmpty colSpan={5}>Loading production batches…</TableEmpty>
+          ) : isLoadingError ? (
+            <QueryErrorRow
+              colSpan={5}
+              title="The production batches could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
+          ) : (
+            batches.length === 0 && (
+              <TableEmpty colSpan={5}>No production batches recorded yet.</TableEmpty>
+            )
           )}
           {batches.map((b) => (
             <TR key={b.id}>
@@ -173,13 +202,12 @@ export default function ProductionPage() {
 
       <Modal
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={close}
+        dirty={unsaved}
         title="Record Production Batch"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={close} />
             <Button onClick={record} disabled={recording.isPending}>
               Record Batch
             </Button>

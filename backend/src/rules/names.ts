@@ -1,8 +1,9 @@
 import { ConflictException } from '@nestjs/common'
 import { lockKey } from '../common/utils/serialize'
+import { spaced } from '../common/utils/spacing'
 
 export function sameName(name: string) {
-  return { equals: name.trim(), mode: 'insensitive' as const }
+  return { equals: spaced(name), mode: 'insensitive' as const }
 }
 
 export function besides(id: string | undefined) {

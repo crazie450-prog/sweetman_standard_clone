@@ -5,8 +5,9 @@ import { usePathname, useRouter } from 'next/navigation'
 import { useEffect, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { cn } from '@/lib/utils/cn'
-import { ToastProvider } from '@/components/ui'
+import { QueryError, ToastProvider } from '@/components/ui'
 import { queries } from '@/lib/api/queries'
+import { LoadFailures } from '@/components/layout/LoadFailures'
 
 const TABS = [
   { href: '/admin/organizations', label: 'Organizations' },
@@ -18,13 +19,30 @@ const TABS = [
 export default function AdminLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname()
   const router = useRouter()
-  const { data: currentUser, isLoading } = useQuery(queries.orgCurrent())
+  const {
+    data: currentUser,
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.orgCurrent())
 
-  const denied = !isLoading && !currentUser?.isPlatformAdmin
+  const denied = !isLoading && !isLoadingError && !currentUser?.isPlatformAdmin
   useEffect(() => {
     if (denied) router.replace('/dashboard')
   }, [denied, router])
 
+  if (isLoadingError) {
+    return (
+      <main className="mx-auto max-w-6xl p-4 sm:p-6">
+        <QueryError
+          title="Your account details could not be loaded."
+          error={error}
+          onRetry={refetch}
+        />
+      </main>
+    )
+  }
   if (isLoading || denied) return null
 
   return (
@@ -61,6 +79,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
             </Link>
           </div>
         </header>
+        <LoadFailures />
         <main className="mx-auto max-w-6xl p-4 sm:p-6">{children}</main>
       </div>
     </ToastProvider>

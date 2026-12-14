@@ -6,7 +6,9 @@ import { recordedAt, statedPeriod } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
 import { conversionRules } from '../../costing/costing.service'
 import { bridgedConversion } from '../../costing/units'
-import { takeFromStock } from '../../rules/stock'
+import { assertQuantityKept, takeFromStock } from '../../rules/stock'
+import { serialized, type Serial } from '../../common/utils/serialize'
+import { unitRulesLock } from '../../rules/names'
 import { costHere, locationSelect } from '../ingredients/pricing'
 import { stillHeld } from '../ingredients/ingredients.service'
 import { WASTE_REASONS } from './reasons'
@@ -78,18 +80,25 @@ export class WasteService {
   async create(dto: CreateWasteEntryDto) {
     const ctx = requireTenant()
     const locationId = requireLocation()
-    const ingredient = await this.prisma.client.ingredient.findUnique({
-      where: { id: dto.ingredientId },
-      include: { perLocation: locationSelect(locationId) },
-    })
-    if (!ingredient)
-      throw new BadRequestException({ code: 'UNKNOWN_INGREDIENT', message: 'Unknown ingredientId' })
-
-    const quantity = await this.inCountedUnit(dto, ingredient)
-    const value = money(quantity * costHere(ingredient))
     const date = recordedAt(dto.date, await zoneHere(this.prisma))
 
-    return this.prisma.client.$transaction(async (tx) => {
+    return serialized(this.prisma.client, unitRulesLock(ctx.organizationId), async (tx) => {
+      const ingredient = await tx.ingredient.findUnique({
+        where: { id: dto.ingredientId },
+        include: { perLocation: locationSelect(locationId) },
+      })
+      if (!ingredient)
+        throw new BadRequestException({
+          code: 'UNKNOWN_INGREDIENT',
+          message: 'Unknown ingredientId',
+        })
+      const quantity = await this.inCountedUnit(dto, ingredient, tx)
+      assertQuantityKept(
+        quantity,
+        { quantity: Math.abs(dto.quantity), unit: dto.unit || ingredient.unit },
+        ingredient,
+      )
+      const value = money(quantity * costHere(ingredient))
       const entry = await tx.wasteEntry.create({
         data: {
           organizationId: ctx.organizationId,
@@ -132,10 +141,11 @@ export class WasteService {
   private async inCountedUnit(
     dto: CreateWasteEntryDto,
     ingredient: { id: string; name: string; unit: string },
+    db: Serial,
   ) {
     const stated = Math.abs(dto.quantity)
     if (!dto.unit) return stated
-    const rules = await conversionRules(this.prisma.client)
+    const rules = await conversionRules(db)
     const converted = bridgedConversion(stated, dto.unit, ingredient.unit, rules(ingredient.id))
     if (converted === null) {
       throw new BadRequestException({

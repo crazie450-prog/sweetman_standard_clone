@@ -1,11 +1,14 @@
 import { BadRequestException } from '@nestjs/common'
 import { z } from 'zod'
 import { isCalendarDay } from '../../common/utils/calendar'
+import { spaced } from '../../common/utils/spacing'
 import { MONEY_MAX, PORTIONS_MAX, QUANTITY_MAX, RATE_MAX } from '../../common/validation/numeric'
 import { CATEGORY_NAME_MAX, RECORD_NAME_MAX } from '../../common/validation/trimmed'
 import type { DocumentType, ExtractionPayload, RecipePayload, SubRecipe } from './extraction'
-import { dimensionOf, normalizeUnit } from '../../costing/units'
-import { readMeasure } from './measures'
+import { dimensionOf, normalizeUnit, recipeUnit } from '../../costing/units'
+import { amountInName, isAmountPhrase, readMeasure } from './measures'
+import { sameWord } from './names'
+import { invoiceUnit } from './invoice-units'
 
 /* ===== What a reviewed or extracted payload may state ===== */
 
@@ -16,8 +19,9 @@ const YIELD_UNIT_MAX = 20
 const CODE_MAX = 60
 const VENDOR_NAME_MAX = 160
 const DISH_NAME_MAX = 160
+export const CHECK_MAX = 200
 
-const name = (max: number) => z.string().trim().min(1).max(max)
+const name = (max: number) => z.string().trim().min(1).max(max).transform(spaced)
 const optionalText = (max: number) => z.string().trim().max(max).optional()
 const latestDay = () => new Date(Date.now() + 86400000).toISOString().slice(0, 10)
 const isDay = (value: string) =>
@@ -38,20 +42,27 @@ const quantity = z.number().min(-QUANTITY_MAX).max(QUANTITY_MAX)
 const signedRate = z.number().min(-RATE_MAX).max(RATE_MAX)
 const money = z.number().min(-MONEY_MAX).max(MONEY_MAX)
 
+const LINE_KINDS = ['product', 'charge', 'credit'] as const
+
 const invoiceLine = z.object({
   rawName: name(LINE_NAME_MAX),
   sku: optionalText(CODE_MAX),
   quantity,
   unit: z.string().trim().max(UNIT_MAX),
-  unitPrice: signedRate,
+  unitPrice: signedRate.optional(),
+  priceUnit: z.string().trim().max(UNIT_MAX).optional(),
   lineTotal: money.optional(),
+  kind: z.enum(LINE_KINDS).optional(),
+  check: optionalText(CHECK_MAX),
 })
 
 const invoice = z.object({
   kind: z.literal('invoice'),
   vendorName: optionalText(VENDOR_NAME_MAX),
-  number: optionalText(CODE_MAX),
+  number: optionalText(CODE_MAX).transform((stated) => stated || undefined),
   invoiceDate: calendarDate,
+  subtotal: money.nullable().optional(),
+  total: money.nullable().optional(),
   items: z.array(invoiceLine),
 })
 
@@ -79,6 +90,8 @@ const recipeFields = {
         quantity: z.number().min(0).max(QUANTITY_MAX),
         unit: z.string().trim().max(UNIT_MAX),
         quantityText: optionalText(QUANTITY_TEXT_MAX),
+        amountMissing: z.boolean().optional(),
+        check: optionalText(CHECK_MAX),
       }),
     )
     .default([]),
@@ -198,11 +211,24 @@ export function namedMenu(payload: ExtractionPayload, fileName: string): Extract
 }
 
 const coded = (unit: string) => (dimensionOf(unit) === null ? unit : normalizeUnit(unit))
+const recipeCodedUnit = (unit: string) => coded(recipeUnit(unit))
+const invoiceCoded = (unit: string) => invoiceUnit(unit) ?? coded(unit)
+
+const COUNT_IN_NAME = /^(pieces?|pcs?)\s+(?:of\s+)?(\S.*)$/i
+
+function countOut<L extends { rawName: string; unit: string }>(line: L): L {
+  if (line.unit.trim()) return line
+  const found = COUNT_IN_NAME.exec(line.rawName.trim())
+  return found ? { ...line, rawName: found[2], unit: normalizeUnit(found[1]) } : line
+}
 
 const recipeCoded = <T extends SubRecipe>(recipe: T): T => ({
   ...recipe,
-  ...(recipe.yieldUnit ? { yieldUnit: coded(recipe.yieldUnit) } : {}),
-  items: recipe.items.map((line) => ({ ...line, unit: coded(line.unit) })),
+  ...(recipe.yieldUnit ? { yieldUnit: recipeCodedUnit(recipe.yieldUnit) } : {}),
+  items: recipe.items.map((line) => {
+    const counted = countOut(line)
+    return { ...counted, unit: recipeCodedUnit(counted.unit) }
+  }),
 })
 
 export function withUnitCodes(payload: ExtractionPayload): ExtractionPayload {
@@ -211,14 +237,17 @@ export function withUnitCodes(payload: ExtractionPayload): ExtractionPayload {
     return payload.subRecipes ? { ...own, subRecipes: payload.subRecipes.map(recipeCoded) } : own
   }
   if (payload.kind === 'invoice') {
-    return { ...payload, items: payload.items.map((line) => ({ ...line, unit: coded(line.unit) })) }
+    return {
+      ...payload,
+      items: payload.items.map((line) => ({ ...line, unit: invoiceCoded(line.unit) })),
+    }
   }
   return payload
 }
 
 /* ===== Sub-recipes ===== */
 
-const recipeKey = (text: string) => text.trim().toLowerCase()
+const recipeKey = (text: string) => sameWord(text)
 
 const linesOf = (recipe: RecipePayload) => [
   ...recipe.items,
@@ -243,7 +272,12 @@ function withComponentLines(recipe: RecipePayload): RecipePayload {
     ...recipe,
     items: [
       ...recipe.items,
-      ...unnamed.map((sub) => ({ rawName: sub.name, quantity: 1, unit: 'portion' })),
+      ...unnamed.map((sub) => ({
+        rawName: sub.name,
+        quantity: 1,
+        unit: 'portion',
+        amountMissing: true,
+      })),
     ],
   }
 }
@@ -383,21 +417,34 @@ function namedLines(items: unknown, key: string, limits: Record<string, number>)
     .map((line) => (isLoose(line) ? fitted(line, limits) : line))
 }
 
+function withPreparation(rawName: unknown, phrase: string): unknown {
+  if (typeof rawName !== 'string' || !phrase) return rawName
+  if (rawName.toLowerCase().includes(phrase.toLowerCase())) return rawName
+  const named = `${rawName}, ${phrase}`
+  return named.length <= LINE_NAME_MAX ? named : rawName
+}
+
 function unstatedAmount(line: unknown): unknown {
   if (!isLoose(line)) return line
   const { note, ...rest } = line
-  if (rest.quantity !== null && rest.quantity !== undefined)
-    return { ...rest, unit: rest.unit ?? '' }
   const phrase = typeof note === 'string' ? note.trim() : ''
-  const unit = typeof rest.unit === 'string' && rest.unit.trim() ? rest.unit : phrase
-  return { ...rest, quantity: 0, unit: unit.length <= UNIT_MAX ? unit : '' }
+  if (rest.quantity !== null && rest.quantity !== undefined)
+    return { ...rest, rawName: withPreparation(rest.rawName, phrase), unit: rest.unit ?? '' }
+  const unit =
+    typeof rest.unit === 'string' && rest.unit.trim() && !isAmountPhrase(phrase)
+      ? rest.unit
+      : phrase
+  return { ...rest, quantity: 0, unit: unit.length <= UNIT_MAX ? unit : '', amountMissing: true }
 }
 
 function unmeasuredAtZero(line: unknown): unknown {
   if (!isLoose(line) || typeof line.unit !== 'string' || typeof line.quantity !== 'number')
     return line
+  const rawName = typeof line.rawName === 'string' ? line.rawName : ''
+  if (amountInName({ rawName, quantity: line.quantity, unit: line.unit }))
+    return { ...line, quantity: 0, unit: '', amountMissing: true }
   const read = readMeasure({ rawName: '', quantity: line.quantity, unit: line.unit })
-  return read.unmeasured ? { ...line, quantity: 0 } : line
+  return read.unmeasured ? { ...line, quantity: 0, amountMissing: true } : line
 }
 
 function recipeRead(input: Loose): Loose {
@@ -416,6 +463,7 @@ function recipeRead(input: Loose): Loose {
     rawName: LINE_NAME_MAX,
     unit: UNIT_MAX,
     quantityText: QUANTITY_TEXT_MAX,
+    check: CHECK_MAX,
   })
   if (Array.isArray(value.items))
     value.items = value.items.map(unstatedAmount).map(unmeasuredAtZero)
@@ -438,6 +486,7 @@ function withoutUnreadable(input: unknown): unknown {
       rawName: LINE_NAME_MAX,
       unit: UNIT_MAX,
       sku: CODE_MAX,
+      check: CHECK_MAX,
     })
   }
   if (value.kind === 'menu') {

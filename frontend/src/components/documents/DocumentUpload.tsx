@@ -2,10 +2,12 @@
 
 import { useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Button, Modal, UploadZone, useToast } from '@/components/ui'
 import { DOCUMENT_FORMATS, documentsService, type DocumentType } from '@/lib/api/services'
-import type { ConfirmSummary } from '@/lib/api/types'
+import type { ConfirmSummary, EarlierUpload } from '@/lib/api/types'
+import { formatDate } from '@/lib/utils/format'
 import { serverMessage } from '@/lib/api/error'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
@@ -50,7 +52,11 @@ export function uploadPlace(
   }
 }
 
-export type UploadOutcome = { sent: number; refused: { file: string; reason: string }[] }
+export type UploadOutcome = {
+  sent: number
+  refused: { file: string; reason: string }[]
+  repeated: { file: string; earlier: EarlierUpload }[]
+}
 
 export async function sendEach(files: File[], type: DocumentType): Promise<UploadOutcome> {
   const settled = await Promise.allSettled(files.map((f) => documentsService.upload(f, type)))
@@ -59,25 +65,37 @@ export async function sendEach(files: File[], type: DocumentType): Promise<Uploa
       ? [{ file: files[i].name, reason: serverMessage(r.reason, 'refused') }]
       : []
   )
-  return { sent: files.length - refused.length, refused }
+  const repeated = settled.flatMap((r, i) =>
+    r.status === 'fulfilled' && r.value.duplicateOf.length > 0
+      ? [{ file: files[i].name, earlier: r.value.duplicateOf[0] }]
+      : []
+  )
+  return { sent: files.length - refused.length, refused, repeated }
 }
 
-export function uploadSentence({ sent, refused }: UploadOutcome): {
+export function repeatedSentence({ file, earlier }: UploadOutcome['repeated'][number]): string {
+  const named = earlier.file === file ? '' : ` as ${earlier.file}`
+  return `${file} was uploaded before, on ${formatDate(earlier.uploadedAt)}${named}; its reading is reused unless you read it again`
+}
+
+export function uploadSentence({ sent, refused, repeated }: UploadOutcome): {
   tone: 'success' | 'warning' | 'danger'
   text: string
 } {
   const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`
   const why = refused.map((r) => `${r.file}: ${r.reason}`).join('; ')
+  const again = repeated.map(repeatedSentence).join('; ')
+  const seen = again ? `. ${again}` : ''
   if (refused.length === 0) {
     return {
-      tone: 'success',
-      text: `${files(sent)} sent for reading; review them in Documents before anything is saved`,
+      tone: repeated.length > 0 ? 'warning' : 'success',
+      text: `${files(sent)} sent for reading; review them in Documents before anything is saved${seen}`,
     }
   }
   if (sent === 0) return { tone: 'danger', text: `Nothing was uploaded. ${why}` }
   return {
     tone: 'warning',
-    text: `${files(sent)} sent for reading, ${files(refused.length)} refused. ${why}`,
+    text: `${files(sent)} sent for reading, ${files(refused.length)} refused. ${why}${seen}`,
   }
 }
 
@@ -91,6 +109,8 @@ export function confirmSentence(result: ConfirmSummary): {
   if (result.unconverted)
     told.push(`${lines(result.unconverted)} in a unit that could not be converted`)
   if (result.credits) told.push(`${lines(result.credits)} of credit recorded without moving stock`)
+  if (result.charges)
+    told.push(`${lines(result.charges)} of charges kept on the invoice without moving stock`)
   if (result.vendorUnmatched) told.push('the vendor is not on the vendor list')
   const added = result.added
     ? `, ${result.added} new ${result.added === 1 ? 'ingredient' : 'ingredients'} added`
@@ -123,6 +143,7 @@ export function DocumentUploadButton({
   const locationId = useActiveLocationId()
   const place = uploadPlace(type, locationId, worksEverywhere)
   const [open, setOpen] = useState(false)
+  const router = useRouter()
   const what = WHAT[type]
 
   const upload = useMutation({
@@ -131,7 +152,9 @@ export function DocumentUploadButton({
       const said = uploadSentence(outcome)
       toast(said.tone, said.text)
       void invalidate('documents')
-      if (outcome.refused.length === 0) setOpen(false)
+      if (outcome.sent === 0) return
+      setOpen(false)
+      router.push(`/documents?type=${type}`)
     },
     onError: (e) => toast('danger', serverMessage(e, 'Could not upload the files')),
   })
@@ -169,7 +192,7 @@ export function DocumentUploadButton({
               hint={`Drag and drop ${what.one} files here`}
               onFiles={(f) => f.length > 0 && upload.mutate(f)}
               disabled={!place.open || upload.isPending}
-              disabledHint={place.hint}
+              disabledHint={place.open ? undefined : place.hint}
             />
           </div>
         )}

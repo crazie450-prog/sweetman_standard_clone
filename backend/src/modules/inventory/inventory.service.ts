@@ -4,12 +4,20 @@ import { requireLocation, requireTenant, type TenantContext } from '../../tenanc
 import { money, num, rounded, percent } from '../../common/utils/decimal'
 import { statedPeriod, weekStartKey } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
-import { takeFromStock } from '../../rules/stock'
+import { assertQuantityKept, takeFromStock } from '../../rules/stock'
+import { receiveAgainstOrders } from '../../rules/orders'
+import { unitRulesLock } from '../../rules/names'
+import { conversionRules } from '../../costing/costing.service'
+import { serialized } from '../../common/utils/serialize'
 import { costHere, deliveryPrice, locationSelect, vendorHere } from '../ingredients/pricing'
 import type { Prisma, TxType } from '../../generated/prisma/client'
 import { pageOf, pageWindow, type PageQuery } from '../../common/dto/pagination.dto'
-import { PeriodQuery } from '../../common/dto/period.dto'
-import { TransactionsQuery, CreateTransactionDto, type TxKind } from './dto/inventory.dto'
+import {
+  TransactionsQuery,
+  TransactionsSummaryQuery,
+  CreateTransactionDto,
+  type TxKind,
+} from './dto/inventory.dto'
 
 const TX_FILTER: Record<TxKind, Prisma.InventoryTransactionWhereInput> = {
   received: { OR: [{ type: 'RECEIVE' }, { type: 'ADJUST', quantity: { gte: 0 } }] },
@@ -65,11 +73,15 @@ export class InventoryService {
     )
   }
 
-  async transactionsSummary(query: PeriodQuery) {
+  async transactionsSummary(query: TransactionsSummaryQuery) {
     const createdAt = statedPeriod(query.from, query.to, await zoneHere(this.prisma))
     const sum = async (where: Prisma.InventoryTransactionWhereInput) => {
       const found = await this.prisma.client.inventoryTransaction.aggregate({
-        where: { createdAt, ...where },
+        where: {
+          createdAt,
+          ...(query.ingredientId ? { ingredientId: query.ingredientId } : {}),
+          ...where,
+        },
         _sum: { cost: true },
         _count: true,
       })
@@ -93,11 +105,45 @@ export class InventoryService {
     }
   }
 
+  async heldAt<
+    Row extends {
+      id: string
+      onHand: number
+      costPerUnit: number
+      reorderLevel: number
+      isActive: boolean
+    },
+  >(day: string, rows: Row[]) {
+    const { lte: closed } = statedPeriod(undefined, day, await zoneHere(this.prisma))
+    const since = await this.prisma.client.inventoryTransaction.groupBy({
+      by: ['ingredientId'],
+      where: { createdAt: { gt: closed } },
+      _sum: { quantity: true },
+    })
+    const moved = new Map(since.map((m) => [m.ingredientId, num(m._sum.quantity ?? 0)]))
+    return rows
+      .map((row) => {
+        const onHand = Math.round((row.onHand - (moved.get(row.id) ?? 0)) * 1000) / 1000
+        return {
+          ...row,
+          onHand,
+          value: money(onHand * row.costPerUnit),
+          status: (onHand <= row.reorderLevel ? 'low' : 'ok') as 'low' | 'ok',
+          lowAt: [] as string[],
+        }
+      })
+      .filter((row) => row.isActive || row.onHand !== 0)
+  }
+
   private async transactionsWhere(
     query: TransactionsQuery,
   ): Promise<Prisma.InventoryTransactionWhereInput> {
     const createdAt = statedPeriod(query.from, query.to, await zoneHere(this.prisma))
-    return { createdAt, ...(query.type ? TX_FILTER[query.type] : {}) }
+    return {
+      createdAt,
+      ...(query.ingredientId ? { ingredientId: query.ingredientId } : {}),
+      ...(query.type ? TX_FILTER[query.type] : {}),
+    }
   }
 
   async createTransaction(dto: CreateTransactionDto) {
@@ -122,13 +168,6 @@ export class InventoryService {
         message: 'A counted quantity cannot be negative',
       })
     }
-    const ingredient = await this.prisma.client.ingredient.findUnique({
-      where: { id: dto.ingredientId },
-      include: { perLocation: locationSelect(locationId) },
-    })
-    if (!ingredient)
-      throw new BadRequestException({ code: 'UNKNOWN_INGREDIENT', message: 'Unknown ingredientId' })
-
     const signed =
       dto.type === 'RECEIVE'
         ? Math.abs(dto.quantity)
@@ -136,7 +175,21 @@ export class InventoryService {
           ? -Math.abs(dto.quantity)
           : dto.quantity
 
-    return this.prisma.client.$transaction(async (tx) => {
+    return serialized(this.prisma.client, unitRulesLock(ctx.organizationId), async (tx) => {
+      const ingredient = await tx.ingredient.findUnique({
+        where: { id: dto.ingredientId },
+        include: { perLocation: locationSelect(locationId) },
+      })
+      if (!ingredient)
+        throw new BadRequestException({
+          code: 'UNKNOWN_INGREDIENT',
+          message: 'Unknown ingredientId',
+        })
+      assertQuantityKept(
+        dto.quantity,
+        { quantity: dto.quantity, unit: ingredient.unit },
+        ingredient,
+      )
       if (dto.type === 'COUNT') {
         await tx.ingredientLocationStock.updateMany({
           where: { ingredientId: dto.ingredientId, locationId },
@@ -199,6 +252,14 @@ export class InventoryService {
           update: { onHand: { increment: signed } },
         })
       }
+      if (dto.type === 'RECEIVE') {
+        await receiveAgainstOrders(
+          tx,
+          { organizationId: ctx.organizationId, locationId, vendorId: null },
+          [{ ingredientId: dto.ingredientId, quantity: signed, unit: ingredient.unit }],
+          await conversionRules(tx),
+        )
+      }
 
       const paid =
         dto.type === 'RECEIVE' && dto.cost !== undefined
@@ -246,7 +307,7 @@ export class InventoryService {
     >()
     for (const t of rows) {
       const period = weekStartKey(t.createdAt, zone)
-      const key = `${period}|${t.ingredient.name}`
+      const key = `${period}|${t.ingredient.name}|${t.unit}`
       const cur = acc.get(key) ?? {
         period,
         ingredient: t.ingredient.name,

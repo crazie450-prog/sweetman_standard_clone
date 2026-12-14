@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
 import {
   apiGet,
   apiUrl,
@@ -32,6 +33,8 @@ test.describe('Entry points', () => {
 })
 
 test.describe('Error monitoring', () => {
+  test.use({ expectedFault: /probe: unhandled in the browser/ })
+
   test('with no BugSnag key the browser loads nothing and reports to nobody', async ({ page }) => {
     test.skip(Boolean(process.env.NEXT_PUBLIC_BUGSNAG_API_KEY), 'this build carries a BugSnag key')
     const reached: string[] = []
@@ -73,6 +76,7 @@ test.describe('Navigation', () => {
       'Settings',
       'Team',
       'Property Management',
+      'Units',
       'Unit Conversions',
       'Categories',
       'Subscription & Billing',
@@ -448,6 +452,8 @@ test.describe('A remembered location', () => {
 })
 
 test.describe('A screen that fails to draw', () => {
+  test.use({ expectedFault: /\w+\.filter is not a function|Minified React error/ })
+
   test('says so inside the application and offers a way on', async ({ page }) => {
     await signInAs(page, 'owner')
     await page.route('**/api/inventory', (route) =>

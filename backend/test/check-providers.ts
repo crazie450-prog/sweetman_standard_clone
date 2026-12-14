@@ -14,7 +14,6 @@ import {
 import {
   ClaudeExtractor,
   GeminiExtractor,
-  PairExtractor,
   type DocumentExtractor,
 } from '../src/modules/documents/extraction'
 import { StorageService } from '../src/storage/storage.service'
@@ -58,16 +57,10 @@ async function documents(): Promise<Outcome> {
           model: config.getOrThrow('ANTHROPIC_MODEL', { infer: true }),
           effort: config.getOrThrow('ANTHROPIC_EFFORT', { infer: true }),
         })
-      : provider === 'pair'
-        ? new PairExtractor({
-            apiKey: config.getOrThrow('GEMINI_API_KEY', { infer: true }),
-            draftModel: config.getOrThrow('GEMINI_DRAFT_MODEL', { infer: true }),
-            reviewModel: config.getOrThrow('GEMINI_REVIEW_MODEL', { infer: true }),
-          })
-        : new GeminiExtractor({
-            apiKey: config.getOrThrow('GEMINI_API_KEY', { infer: true }),
-            model: config.getOrThrow('GEMINI_MODEL', { infer: true }),
-          })
+      : new GeminiExtractor({
+          apiKey: config.getOrThrow('GEMINI_API_KEY', { infer: true }),
+          model: config.getOrThrow('GEMINI_MODEL', { infer: true }),
+        })
   const results = await extractor.extract({
     type: 'invoice',
     fileName: 'check.txt',

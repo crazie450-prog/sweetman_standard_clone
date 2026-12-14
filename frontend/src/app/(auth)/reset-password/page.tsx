@@ -6,6 +6,7 @@ import { Suspense, useState, type FormEvent } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Button, Card, Spinner, TextField } from '@/components/ui'
 import { authService } from '@/lib/api/services'
+import { ApiError } from '@/lib/api/client'
 import { serverMessage } from '@/lib/api/error'
 
 export default function ResetPasswordPage() {
@@ -48,10 +49,16 @@ function Shell({ title, children }: { title: string; children: React.ReactNode }
 
 function RequestLink() {
   const [sent, setSent] = useState(false)
+  const [error, setError] = useState('')
 
   const request = useMutation({
-    mutationFn: (email: string) => authService.forgotPassword(email).catch(() => undefined),
-    onSettled: () => setSent(true),
+    mutationFn: (email: string) => authService.forgotPassword(email),
+    onMutate: () => setError(''),
+    onSuccess: () => setSent(true),
+    onError: (err) =>
+      setError(
+        serverMessage(err, 'The request could not be sent. Check the connection and try again.')
+      ),
   })
 
   const onSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -76,6 +83,7 @@ function RequestLink() {
             required
             autoComplete="email"
             help="The reset link is sent to this address"
+            error={error}
           />
           <Button type="submit" loading={request.isPending} className="w-full">
             Send Reset Link
@@ -97,7 +105,12 @@ function SetNewPassword({ token }: { token: string }) {
       setDone(true)
       setTimeout(() => router.push('/login'), 1800)
     },
-    onError: (err) => setError(serverMessage(err, 'This reset link is invalid or has expired.')),
+    onError: (err) =>
+      setError(
+        err instanceof ApiError
+          ? serverMessage(err, 'This reset link is invalid or has expired.')
+          : 'The password could not be set. Check the connection and try again.'
+      ),
   })
 
   const onSubmit = (e: FormEvent<HTMLFormElement>) => {

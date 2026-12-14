@@ -6,7 +6,6 @@ import { use, useEffect, useState } from 'react'
 import {
   Badge,
   Button,
-  Checkbox,
   ConfirmDialog,
   Modal,
   PAGE_SIZE,
@@ -17,6 +16,7 @@ import {
   StatusBadge,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TH,
@@ -25,20 +25,41 @@ import {
   UploadZone,
   usePageOffset,
   useToast,
+  ModalCancel,
 } from '@/components/ui'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { DOCUMENT_FORMATS, documentsService } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
-import type { ConfirmResult, DocumentJob, DocumentType, ExtractionPayload } from '@/lib/api/types'
-import { ExtractionEditor } from '@/components/documents/ExtractionEditor'
+import type {
+  ConfirmResult,
+  DocumentJob,
+  DocumentType,
+  ExtractionPayload,
+  ReviewIssue,
+} from '@/lib/api/types'
+import {
+  ExtractionEditor,
+  withoutLine,
+  type Conversion,
+} from '@/components/documents/ExtractionEditor'
+import {
+  createNamesOf,
+  namedLines,
+  NewIngredients,
+  rowsCarried,
+  type NewIngredientRow,
+} from '@/components/documents/NewIngredients'
 import {
   confirmSentence,
+  repeatedSentence,
   sendEach,
   uploadPlace,
   uploadSentence,
+  type UploadOutcome,
 } from '@/components/documents/DocumentUpload'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
+import { NewIngredientDialog } from '@/components/catalogue/NewIngredientDialog'
 import { MissingConversions } from '@/components/documents/MissingConversions'
 import { PriceJumps } from '@/components/documents/PriceJumps'
 import { ReviewSummary } from '@/components/documents/issues'
@@ -47,6 +68,9 @@ import { formatDate } from '@/lib/utils/format'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 import { ingredientChoices } from '@/lib/utils/options'
+import { differs } from '@/lib/utils/differs'
+import { stockUnitFor, useUnits } from '@/lib/api/useUnits'
+import { describeReading } from '@/lib/utils/model-reading'
 
 const TYPE_OPTIONS: { value: DocumentType; label: string }[] = [
   { value: 'invoice', label: 'Invoice' },
@@ -94,17 +118,44 @@ function FileCell({ name }: { name: string }) {
 const isDocumentType = (value: unknown): value is DocumentType =>
   TYPE_OPTIONS.some((o) => o.value === value)
 
+const acceptedLinesOf = (byLine: Record<number, string>) =>
+  Object.entries(byLine).map(([line, ingredientId]) => ({ line: Number(line), ingredientId }))
+
+const unitsAsWritten = (payload: ExtractionPayload | null): Record<number, string> =>
+  payload?.kind === 'invoice'
+    ? Object.fromEntries(payload.items.map((line, i) => [i, line.unit]))
+    : {}
+
 function DocumentsPage({ only }: { only: DocumentType | null }) {
   const [reviewId, setReviewId] = useState<string | null>(null)
   const [draft, setDraft] = useState<ExtractionPayload | null>(null)
   const [syncedFor, setSyncedFor] = useState<string | null>(null)
-  const [type, setType] = useState<DocumentType>(only ?? 'invoice')
+  const locationId = useActiveLocationId()
+  const { worksEverywhere, can } = useCurrentUser()
+  const [type, setType] = useState<DocumentType>(
+    only ?? (!locationId && worksEverywhere ? 'recipe' : 'invoice')
+  )
   const [shown, setShown] = useState<DocumentType | ''>(only ?? '')
   const [pendingDelete, setPendingDelete] = useState<DocumentJob | null>(null)
-  const [createMissing, setCreateMissing] = useState(false)
+  const [newRows, setNewRows] = useState<Record<string, NewIngredientRow>>({})
+  const [acceptedJumps, setAcceptedJumps] = useState<Record<number, string>>({})
+  const [acceptedByPart, setAcceptedByPart] = useState<Record<string, Record<number, string>>>({})
+  const acceptedMatches = (reviewId ? acceptedByPart[reviewId] : undefined) ?? {}
+  const setAcceptedMatches = (next: (now: Record<number, string>) => Record<number, string>) => {
+    if (reviewId) setAcceptedByPart((all) => ({ ...all, [reviewId]: next(all[reviewId] ?? {}) }))
+  }
+  const [converting, setConverting] = useState<Record<number, Conversion>>({})
+  const [written, setWritten] = useState<Record<number, string>>({})
+  const lineCount = draft?.kind === 'invoice' ? draft.items.length : 0
+  const halfConverted = Object.entries(converting).some(
+    ([line, c]) => Number(line) < lineCount && !(Number(c.amount) > 0)
+  )
+  const acceptedLines = acceptedLinesOf(acceptedMatches)
   const [notConfirmed, setNotConfirmed] = useState<(ConfirmResult & { file: string })[]>([])
-  const locationId = useActiveLocationId()
-  const { worksEverywhere } = useCurrentUser()
+  const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set())
+  const [repeated, setRepeated] = useState<UploadOutcome['repeated']>([])
+  const [naming, setNaming] = useState<string | null>(null)
+  const units = useUnits()
   const place = uploadPlace(type, locationId, worksEverywhere)
   const toast = useToast()
   const qc = useQueryClient()
@@ -116,7 +167,13 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     refetchInterval: (query) => ((query.state.data?.reading ?? 0) > 0 ? 1500 : false),
   })
   const reading = summary?.reading ?? 0
-  const { data: page, isLoading } = useQuery({
+  const {
+    data: page,
+    isLoading,
+    isLoadingError: pageFailed,
+    error: pageError,
+    refetch: refetchPage,
+  } = useQuery({
     ...queries.documents({ type: shown || undefined, offset, limit: PAGE_SIZE }),
     refetchInterval: (query) =>
       reading > 0 ||
@@ -140,32 +197,43 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     return () => clearTimeout(wait)
   }, [reviewId, draft])
   const current = checked && checked.id === reviewId ? checked : null
+  const checkedNames = createNamesOf(newRows, current?.payload ?? null)
   const {
     data: checkResult,
     isFetching: checking,
     isError: checkFailed,
+    refetch: checkAgain,
   } = useQuery({
     queryKey: [
       'document-check',
       current?.id,
       reviewRead,
-      createMissing,
+      JSON.stringify(checkedNames),
+      JSON.stringify(acceptedLines),
       JSON.stringify(current?.payload),
     ],
     queryFn: () =>
       documentsService.check(
         (current as { id: string }).id,
         (current as { payload: ExtractionPayload }).payload,
-        createMissing
+        { createNames: checkedNames, acceptedMatches: acceptedLines }
       ),
     enabled: !!current,
     placeholderData: (previous, query) =>
       query?.queryKey[1] === current?.id ? previous : undefined,
   })
   const issues = current ? (checkResult?.issues ?? []) : []
-  const unchecked = !!reviewId && !checkFailed && !checkResult
-  const blocking = issues.filter((i) => i.severity === 'error')
-  const blockingAll = blocking.filter((i) => i.code !== 'RECIPE_COMPONENTS_UNCONFIRMED')
+  const newNames = current ? (checkResult?.newNames ?? []) : []
+  const matches = (current ? checkResult?.matches : undefined) ?? review?.matches ?? []
+  const unchecked = !!reviewId && (checkFailed || !checkResult)
+  const acceptedJump = (i: ReviewIssue) =>
+    i.code === 'PRICE_FAR_FROM_USUAL' && i.line !== undefined && acceptedJumps[i.line] === i.message
+  const reviewed = issues.map((i) => (acceptedJump(i) ? { ...i, severity: 'warning' as const } : i))
+  const accepted = issues.flatMap((i) => (acceptedJump(i) && i.line !== undefined ? [i.line] : []))
+  const blocking = reviewed.filter((i) => i.severity === 'error')
+  const blockingAll = issues.filter(
+    (i) => i.severity === 'error' && i.code !== 'RECIPE_COMPONENTS_UNCONFIRMED'
+  )
 
   const { data: ingredients = [] } = useQuery({
     ...queries.ingredients(),
@@ -175,23 +243,88 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
   const mapName = useMutation({
     mutationFn: (vars: { rawName: string; ingredientId: string }) =>
       documentsService.mapName(reviewId as string, vars.rawName, vars.ingredientId),
-    onSuccess: (next) => {
+    onSuccess: (next, vars) => {
       qc.setQueryData(queries.document(reviewId ?? '').queryKey, next)
+      if (draft?.kind === 'invoice') {
+        const named = vars.rawName.trim().toLowerCase()
+        const choosable = (i: number) => {
+          const { ingredient, conflict } = matches[i] ?? {}
+          return (
+            !conflict || vars.ingredientId === conflict.id || vars.ingredientId === ingredient?.id
+          )
+        }
+        setAcceptedMatches((now) => ({
+          ...now,
+          ...Object.fromEntries(
+            draft.items.flatMap((line, i) =>
+              line.rawName.trim().toLowerCase() === named && choosable(i)
+                ? [[i, vars.ingredientId]]
+                : []
+            )
+          ),
+        }))
+      }
       toast('success', 'Name mapped to the catalogue')
     },
     onError: (e) => toast('danger', serverMessage(e, 'Could not map the name')),
   })
 
-  if (review && review.id !== syncedFor) {
+  const [syncedFrom, setSyncedFrom] = useState<ExtractionPayload | null>(null)
+  if (
+    review &&
+    (review.id !== syncedFor ||
+      (differs(review.extraction ?? null, syncedFrom) && !differs(draft, syncedFrom)))
+  ) {
     setSyncedFor(review.id)
+    setSyncedFrom(review.extraction ?? null)
     setDraft(review.extraction ?? null)
+    setConverting({})
+    setWritten(unitsAsWritten(review.extraction ?? null))
+    if (!opened.has(review.id)) setOpened(new Set([...opened, review.id]))
+  }
+  const unsavedReview = !!review && syncedFor === review.id && differs(draft, syncedFrom)
+
+  const writtenUnitOf = (rawName: string) => {
+    const spelled = rawName.trim().toLowerCase()
+    if (draft?.kind === 'invoice') {
+      const at = draft.items.findIndex((line) => line.rawName.trim().toLowerCase() === spelled)
+      return at === -1 ? '' : (written[at] ?? draft.items[at].unit)
+    }
+    const lines =
+      draft?.kind === 'recipe' ? [draft, ...(draft.subRecipes ?? [])].flatMap((r) => r.items) : []
+    return lines.find((line) => line.rawName.trim().toLowerCase() === spelled)?.unit ?? ''
+  }
+
+  const editDraft = (next: ExtractionPayload) => {
+    if (namedLines(next).length < namedLines(draft).length)
+      setNewRows((rows) => rowsCarried(rows, next))
+    setDraft(next)
+  }
+
+  const removeLine = (removed: number) => {
+    if (draft?.kind !== 'invoice') return
+    editDraft({ ...draft, items: draft.items.filter((_, j) => j !== removed) })
+    setConverting((now) => withoutLine(now, removed))
+    setAcceptedMatches((now) => withoutLine(now, removed))
+    setAcceptedJumps((now) => withoutLine(now, removed))
+    setWritten((now) => withoutLine(now, removed))
+  }
+
+  const showPart = (id: string | null) => {
+    setReviewId(id)
+    setDraft(null)
+    setSyncedFor(null)
+    setSyncedFrom(null)
+    setNewRows({})
+    setAcceptedJumps({})
+    setConverting({})
+    setWritten({})
   }
 
   const closeReview = () => {
-    setReviewId(null)
-    setDraft(null)
-    setSyncedFor(null)
-    setCreateMissing(false)
+    showPart(null)
+    setAcceptedByPart({})
+    setOpened(new Set())
   }
 
   const upload = useMutation({
@@ -199,7 +332,9 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     onSuccess: (outcome) => {
       const said = uploadSentence(outcome)
       toast(said.tone, said.text)
+      setRepeated(outcome.repeated)
       void invalidate('documents')
+      if (outcome.sent > 0 && shown && shown !== type) setShown(type)
     },
     onError: (e) => toast('danger', serverMessage(e, 'Upload failed')),
   })
@@ -208,6 +343,7 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     review && review.id === reviewId
       ? review.siblings.filter((d) => d.status === 'requires_review')
       : []
+  const openedHere = alsoWaiting.filter((d) => opened.has(d.id))
   const fileOf = (id: string) =>
     (review?.id === id ? review.file : undefined) ??
     alsoWaiting.find((d) => d.id === id)?.file ??
@@ -215,8 +351,20 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     id
 
   const confirm = useMutation({
-    mutationFn: ({ id, payload }: { id: string; payload: ExtractionPayload }) =>
-      documentsService.confirm(id, payload, createMissing),
+    mutationFn: ({
+      id,
+      payload,
+      accepted,
+    }: {
+      id: string
+      payload: ExtractionPayload
+      accepted: number[]
+    }) =>
+      documentsService.confirm(id, payload, {
+        createNames: createNamesOf(newRows, payload),
+        acceptedPriceJumps: accepted,
+        acceptedMatches: acceptedLines,
+      }),
     onSuccess: (result) => {
       const said = confirmSentence(result)
       toast(said.tone, said.text)
@@ -229,10 +377,16 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
   const confirmAll = useMutation({
     mutationFn: async ({ id, payload }: { id: string; payload: ExtractionPayload }) =>
       (
-        await documentsService.confirmMany([id, ...alsoWaiting.map((d) => d.id)], createMissing, {
-          id,
-          payload,
-        })
+        await documentsService.confirmMany(
+          [id, ...openedHere.map((d) => d.id)],
+          createNamesOf(newRows, payload),
+          { id, payload, acceptedMatches: acceptedLines },
+          openedHere.flatMap((d) =>
+            acceptedByPart[d.id]
+              ? [{ id: d.id, acceptedMatches: acceptedLinesOf(acceptedByPart[d.id]) }]
+              : []
+          )
+        )
       ).results,
     onSuccess: (results) => {
       const failed = results.filter((r) => r.error).map((r) => ({ ...r, file: fileOf(r.id) }))
@@ -257,6 +411,51 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
     },
     onError: (e) => toast('danger', serverMessage(e, 'Could not re-queue the document')),
   })
+
+  const readAgain = useMutation({
+    mutationFn: (id: string) => documentsService.readAgain(id),
+    onSuccess: () => {
+      toast('info', 'The document is being read again')
+      void invalidate('documents')
+    },
+    onError: (e) => toast('danger', serverMessage(e, 'Could not read the document again')),
+  })
+
+  const actionsOf = (d: DocumentJob) => (
+    <>
+      {d.status === 'requires_review' && (
+        <Button size="sm" onClick={() => setReviewId(d.id)}>
+          Review
+        </Button>
+      )}
+      {d.status === 'requires_review' && d.reusedFrom && (
+        <Button
+          variant="secondary"
+          size="sm"
+          className="ml-1.5"
+          onClick={() => readAgain.mutate(d.id)}
+          disabled={readAgain.isPending}
+        >
+          Read again
+        </Button>
+      )}
+      {d.status === 'failed' && !d.part && (
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => retry.mutate(d.id)}
+          disabled={retry.isPending}
+        >
+          Retry
+        </Button>
+      )}
+      {d.status !== 'confirmed' && d.status !== 'partially_processed' && (
+        <Button variant="ghost" size="sm" className="ml-1.5" onClick={() => setPendingDelete(d)}>
+          Delete
+        </Button>
+      )}
+    </>
+  )
 
   const remove = useMutation({
     mutationFn: (id: string) => documentsService.remove(id),
@@ -287,6 +486,24 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
         />
       </div>
 
+      {repeated.length > 0 && (
+        <section
+          aria-label="Files uploaded before"
+          className="mb-4 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-warning-600 bg-warning-50 px-3 py-2 text-sm text-warning-800 dark:bg-warning-900/20 dark:text-warning-100"
+        >
+          <div className="min-w-0 space-y-1">
+            {repeated.map((r) => (
+              <p key={r.file} className="break-words">
+                {repeatedSentence(r)}
+              </p>
+            ))}
+          </div>
+          <Button variant="ghost" size="sm" onClick={() => setRepeated([])}>
+            Dismiss
+          </Button>
+        </section>
+      )}
+
       <div className="mb-3 flex justify-end">
         <SelectField
           label="Show"
@@ -305,12 +522,20 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
             <TH>Type</TH>
             <TH>Uploaded</TH>
             <TH>Status</TH>
-            <TH className="text-right">Actions</TH>
+            <TH className="text-right max-md:hidden">Actions</TH>
           </TR>
         </THead>
         <TBody>
           {isLoading && <TableEmpty colSpan={5}>Loading documents…</TableEmpty>}
-          {!isLoading && rows.length === 0 && (
+          {pageFailed && (
+            <QueryErrorRow
+              colSpan={5}
+              title="The documents could not be loaded."
+              error={pageError}
+              onRetry={refetchPage}
+            />
+          )}
+          {!isLoading && !pageFailed && rows.length === 0 && (
             <TableEmpty colSpan={5}>
               {shown ? 'No documents of this type.' : 'No documents uploaded yet.'}
             </TableEmpty>
@@ -325,6 +550,7 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                       part {d.part.index} of {d.part.of}
                     </p>
                   )}
+                  <div className="mt-2 flex flex-wrap items-center md:hidden">{actionsOf(d)}</div>
                 </TD>
                 <TD>
                   <Badge>{d.type}</Badge>
@@ -341,6 +567,11 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                       {d.error}
                     </p>
                   )}
+                  {d.status === 'requires_review' && d.reusedFrom && (
+                    <p className="mt-1 text-xs text-text-muted">
+                      Its reading is reused from an earlier upload of this file
+                    </p>
+                  )}
                   {d.status === 'processing' && (
                     <Progress
                       indeterminate
@@ -351,33 +582,7 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                     />
                   )}
                 </TD>
-                <TD className="text-right">
-                  {d.status === 'requires_review' && (
-                    <Button size="sm" onClick={() => setReviewId(d.id)}>
-                      Review
-                    </Button>
-                  )}
-                  {d.status === 'failed' && !d.part && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => retry.mutate(d.id)}
-                      disabled={retry.isPending}
-                    >
-                      Retry
-                    </Button>
-                  )}
-                  {d.status !== 'confirmed' && d.status !== 'partially_processed' && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="ml-1.5"
-                      onClick={() => setPendingDelete(d)}
-                    >
-                      Delete
-                    </Button>
-                  )}
-                </TD>
+                <TD className="text-right max-md:hidden">{actionsOf(d)}</TD>
               </TR>
             ))}
         </TBody>
@@ -388,12 +593,11 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
         open={!!reviewId}
         onClose={closeReview}
         title={`Review extracted data: ${review?.file ?? ''}`}
+        dirty={unsavedReview}
         size="xl"
         footer={
           <>
-            <Button variant="secondary" onClick={closeReview}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={closeReview} />
             {alsoWaiting.length > 0 && (
               <Button
                 variant="secondary"
@@ -405,20 +609,24 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                   confirmAll.isPending ||
                   confirm.isPending ||
                   unchecked ||
-                  blockingAll.length > 0
+                  blockingAll.length > 0 ||
+                  halfConverted
                 }
               >
-                Confirm all {alsoWaiting.length + 1} from this file
+                Confirm {openedHere.length + 1} opened of {alsoWaiting.length + 1}
               </Button>
             )}
             <Button
-              onClick={() => reviewId && draft && confirm.mutate({ id: reviewId, payload: draft })}
+              onClick={() =>
+                reviewId && draft && confirm.mutate({ id: reviewId, payload: draft, accepted })
+              }
               disabled={
                 !draft ||
                 confirm.isPending ||
                 confirmAll.isPending ||
                 unchecked ||
-                blocking.length > 0
+                blocking.length > 0 ||
+                halfConverted
               }
             >
               Confirm &amp; Apply
@@ -427,14 +635,62 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
         }
       >
         {!reviewId ? null : draft ? (
-          <div className="space-y-3">
+          <div className="space-y-3 max-md:[&_input]:text-base max-md:[&_select]:text-base max-md:[&_textarea]:text-base">
             <p className="text-sm text-text-muted">
               Check the extracted values and correct them if needed. Nothing is written until you
               confirm. On confirm, an invoice updates ingredient prices and receives stock, a sales
               file records the sale, and a recipe or menu file becomes a recipe or a dish.
             </p>
-            <ReviewSummary issues={issues} checking={checking || !current} />
-            <ExtractionEditor payload={draft} onChange={setDraft} issues={issues} />
+            {review?.reading && (
+              <p data-testid="model-reading" className="text-xs text-text-muted">
+                {describeReading(review.reading)}
+              </p>
+            )}
+            {checkFailed && !checking ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger-600 bg-danger-50 px-3 py-2 text-sm text-danger-800 dark:bg-danger-900/20 dark:text-danger-100"
+              >
+                <p>
+                  These values could not be checked, so what would stop a confirm is not shown.
+                  Check again before confirming.
+                </p>
+                <Button size="sm" variant="secondary" onClick={() => void checkAgain()}>
+                  Check again
+                </Button>
+              </div>
+            ) : (
+              <ReviewSummary issues={reviewed} checking={checking || !current} />
+            )}
+            <ExtractionEditor
+              documentId={review?.id}
+              payload={draft}
+              onChange={editDraft}
+              onRemoveLine={removeLine}
+              issues={reviewed}
+              written={written}
+              converting={converting}
+              onConverting={setConverting}
+              accepted={acceptedJumps}
+              matches={matches}
+              acceptedMatches={acceptedMatches}
+              onAcceptMatch={(line, ingredientId) =>
+                setAcceptedMatches((now) => ({
+                  ...Object.fromEntries(
+                    Object.entries(now).filter(([held]) => Number(held) !== line)
+                  ),
+                  ...(ingredientId === null ? {} : { [line]: ingredientId }),
+                }))
+              }
+              onAccept={(line, message) =>
+                setAcceptedJumps((now) => ({
+                  ...Object.fromEntries(
+                    Object.entries(now).filter(([held]) => Number(held) !== line)
+                  ),
+                  ...(message === null ? {} : { [line]: message }),
+                }))
+              }
+            />
             {review && (
               <PriceJumps jumps={review.priceJumps ?? []} read={review.extraction} draft={draft} />
             )}
@@ -443,7 +699,7 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                 <h3 className="text-sm font-semibold">Names that reach no ingredient</h3>
                 <p className="text-[13px] text-text-muted">
                   {draft.kind === 'recipe'
-                    ? 'A recipe cannot be saved until every name means an ingredient, or its cost would be too low. Map each name, or add the ones the catalogue lacks.'
+                    ? 'Map a name the catalogue already holds under another wording. A name left unmapped is added as a new ingredient when the recipe is confirmed, and a line marked optional, to taste or to garnish with no quantity is left out.'
                     : 'A line whose name means nothing here is recorded on the invoice but moves no stock. On an invoice, the name is remembered for the vendor that wrote it.'}
                 </p>
                 <Table>
@@ -473,6 +729,18 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
                               ...ingredientChoices(ingredients),
                             ]}
                           />
+                          {can('staff') && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="mt-1"
+                              aria-label={`New ingredient for ${u.rawName}`}
+                              disabled={mapName.isPending}
+                              onClick={() => setNaming(u.rawName)}
+                            >
+                              + New ingredient
+                            </Button>
+                          )}
                         </TD>
                       </TR>
                     ))}
@@ -486,27 +754,44 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
             {review && draft.kind === 'invoice' && (
               <MissingConversions documentId={review.id} missing={review.unconverted ?? []} />
             )}
-            {draft.kind === 'recipe' &&
-              ((review?.unresolved.length ?? 0) > 0 || alsoWaiting.length > 0) && (
-                <Checkbox
-                  label="Add the names that reach no ingredient to the catalogue, without a price yet"
-                  checked={createMissing}
-                  onChange={(e) => setCreateMissing(e.target.checked)}
-                />
-              )}
-            {draft.kind === 'invoice' && (review?.unresolved.length ?? 0) > 0 && (
-              <Checkbox
-                label="Add the names that reach no ingredient to the catalogue and receive them, at the price on this invoice"
-                checked={createMissing}
-                onChange={(e) => setCreateMissing(e.target.checked)}
-              />
-            )}
+            <NewIngredients
+              documentId={review?.id}
+              names={newNames}
+              rows={newRows}
+              onRows={setNewRows}
+              payload={draft}
+              onPayload={editDraft}
+            />
             {alsoWaiting.length > 0 && (
-              <p className="text-[13px] text-text-muted">
-                This file holds {alsoWaiting.length + 1} documents waiting for review. Confirm all
-                applies this one as edited here and the others as they were extracted; the ones that
-                cannot be confirmed stay here with the reason.
-              </p>
+              <section aria-label="Other parts of this file" className="space-y-2">
+                <p className="text-[13px] text-text-muted">
+                  This file holds {alsoWaiting.length + 1} documents waiting for review, and{' '}
+                  {openedHere.length + 1} of them {openedHere.length === 0 ? 'was' : 'were'} opened
+                  here. Confirm applies this one as edited here and the other opened ones as they
+                  were extracted; the parts you have not opened stay in review. The ones that cannot
+                  be confirmed stay here with the reason.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {alsoWaiting.map((d) => (
+                    <Button
+                      key={d.id}
+                      variant="secondary"
+                      size="sm"
+                      className="h-auto min-h-9 max-w-full py-1.5 text-left break-all max-md:min-h-11"
+                      disabled={unsavedReview || confirm.isPending || confirmAll.isPending}
+                      onClick={() => showPart(d.id)}
+                    >
+                      Open {d.file}
+                    </Button>
+                  ))}
+                </div>
+                {unsavedReview && (
+                  <p className="text-[13px] text-text-muted">
+                    The edits made here are applied only by confirming this part, so confirm it
+                    before opening another part of the file.
+                  </p>
+                )}
+              </section>
             )}
           </div>
         ) : (
@@ -545,6 +830,15 @@ function DocumentsPage({ only }: { only: DocumentType | null }) {
           </TBody>
         </Table>
       </Modal>
+
+      <NewIngredientDialog
+        key={naming ?? ''}
+        open={naming !== null}
+        name={naming ?? ''}
+        unit={stockUnitFor(units, writtenUnitOf(naming ?? ''))}
+        onClose={() => setNaming(null)}
+        onCreated={(made) => naming && mapName.mutate({ rawName: naming, ingredientId: made.id })}
+      />
 
       <ConfirmDialog
         open={pendingDelete !== null}

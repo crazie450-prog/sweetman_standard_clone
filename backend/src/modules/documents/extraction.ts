@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable } from '@nestjs/common'
 import { Workbook } from 'exceljs'
 import JSZip from 'jszip'
 import sharp from 'sharp'
@@ -6,6 +6,21 @@ import WordExtractor from 'word-extractor'
 import { Readable } from 'node:stream'
 import { convertQuantity } from '../../costing/units'
 import { dayOrderOf, numericDay } from './payload.schema'
+import { invoiceUnit } from './invoice-units'
+import { pdfLines, pdfPhotos, type PdfReader, type Run } from './pdf-photos'
+import { isCompoundFile, readXls, XlsUnreadable } from './xls'
+import { assertZipWithinLimits } from './zip-limits'
+import {
+  invoicesOf,
+  pdfRoute,
+  readAsOther,
+  recipesOf,
+  transcribe,
+  type Answer,
+  type Ask,
+  type Piece,
+  type Source,
+} from './transcribe'
 
 /* ===== Extraction payloads ===== */
 
@@ -14,14 +29,20 @@ export interface InvoiceLine {
   sku?: string
   quantity: number
   unit: string
-  unitPrice: number
+  unitPrice?: number
+  priceUnit?: string
   lineTotal?: number
+  kind?: 'product' | 'charge' | 'credit'
+  /* why the line must be checked against the paper before it is confirmed; shown on the review screen */
+  check?: string
 }
 export interface InvoicePayload {
   kind: 'invoice'
   vendorName?: string
   number?: string
   invoiceDate?: string
+  subtotal?: number | null
+  total?: number | null
   items: InvoiceLine[]
 }
 
@@ -41,6 +62,9 @@ export interface RecipeLine {
   quantity: number
   unit: string
   quantityText?: string
+  amountMissing?: boolean
+  /* why the line must be checked against the paper before it is confirmed; shown on the review screen */
+  check?: string
 }
 export interface SubRecipe {
   name: string
@@ -69,9 +93,18 @@ export type DocumentType = 'invoice' | 'recipe' | 'menu' | 'sales'
 
 export type ExtractionPayload = InvoicePayload | SalesPayload | RecipePayload | MenuPayload
 
+export interface ReadBy {
+  model: string
+  promptVersion: string
+  inputTokens: number
+  outputTokens: number
+}
+
 export interface ExtractionResult {
   payload: ExtractionPayload
   confidence: number | null
+  readBy: ReadBy
+  refused?: string
 }
 
 export interface ExtractInput {
@@ -122,6 +155,20 @@ const SUMMARY_ROW =
 
 const isSummaryRow = (name: string) => SUMMARY_ROW.test(name)
 
+const PRINTED_TOTAL = /^(?:total|invoice\s+total|amount\s+due)\s*:?$/i
+
+function printedTotal(row: unknown[]): number | undefined {
+  const at = row.findIndex((cell) => PRINTED_TOTAL.test(String(cell ?? '').trim()))
+  if (at === -1) return undefined
+  return row
+    .slice(at + 1)
+    .map(stated)
+    .filter((n): n is number => n !== undefined)
+    .at(-1)
+}
+
+const CHARGE = /\b(?:fuel|surcharge|delivery|deposit|freight|levy)/i
+
 const blank = (cell: unknown) => plainNumber(cell) === ''
 
 const CURRENCY = /^(usd|eur|gbp|uah)$/i
@@ -133,10 +180,12 @@ function unitAfter(cell: unknown, marked: boolean): string {
   return m && !CURRENCY.test(m[1]) ? m[1].trim() : ''
 }
 
-function pricedPer(price: number, priceUnit: string, lineUnit: string): number {
+const tableUnit = (written: string) => invoiceUnit(written) ?? written
+
+export function pricedPer(price: number, priceUnit: string, lineUnit: string): number | null {
   if (!priceUnit || !lineUnit) return price
   const share = convertQuantity(1, lineUnit, priceUnit)
-  return share === null ? price : Number((price * share).toPrecision(12))
+  return share === null ? null : Number((price * share).toPrecision(12))
 }
 
 const sameText = (a: unknown, b: unknown) =>
@@ -166,11 +215,22 @@ const TYPE_BY_EXTENSION: Record<string, string> = {
   webp: 'image/webp',
   avif: 'image/avif',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   doc: 'application/msword',
   csv: 'text/csv',
   json: 'application/json',
 }
+
+/** The file names an upload is accepted under: every one a reader exists for, and no other. */
+export function readableFileName(fileName: string): boolean {
+  return Object.hasOwn(TYPE_BY_EXTENSION, extensionOf(fileName)) && fileName.includes('.')
+}
+
+/** The formats an upload is refused with, named the way the upload screen names them. */
+export const READABLE_FORMATS = Object.keys(TYPE_BY_EXTENSION)
+  .filter((extension) => extension !== 'jpeg')
+  .map((extension) => extension.toUpperCase())
 
 const extensionOf = (fileName: string): string => fileName.split('.').pop()?.toLowerCase() ?? ''
 
@@ -185,19 +245,37 @@ export async function prepareInput(input: ExtractInput): Promise<ExtractInput> {
   }
 }
 
+const isOldWorkbook = (input: ExtractInput) =>
+  input.mimeType === 'application/vnd.ms-excel' || /\.xls$/i.test(input.fileName)
+
 export function looksTabular(input: ExtractInput): boolean {
   return (
     input.mimeType.includes('csv') ||
     input.mimeType.includes('sheet') ||
-    /\.(csv|xlsx)$/i.test(input.fileName)
+    isOldWorkbook(input) ||
+    /\.(csv|xlsx?)$/i.test(input.fileName)
   )
 }
 
 export class ExtractionRefused extends Error {}
 
+export class CutShort extends ExtractionRefused {}
+
+export class NotThisType extends ExtractionRefused {}
+
 function unreadable(input: ExtractInput, reason: string): Error {
   return new ExtractionRefused(`Could not read ${input.fileName}: ${reason}`)
 }
+
+const readLocally = (model: string): ReadBy => ({
+  model,
+  promptVersion: PROMPT_VERSION,
+  inputTokens: 0,
+  outputTokens: 0,
+})
+
+const resultsOf = (payloads: ExtractionPayload[], readBy: ReadBy): ExtractionResult[] =>
+  payloads.map((payload) => ({ payload, confidence: null, readBy }))
 
 interface Sheet {
   name: string
@@ -243,6 +321,14 @@ function delimiterOf(text: string): string {
 }
 
 async function readSheets(input: ExtractInput): Promise<Sheet[]> {
+  // An Excel 97-2003 workbook (.xls). One saved as .xlsx under the old name is read as .xlsx below.
+  if (isOldWorkbook(input) && isCompoundFile(input.buffer)) {
+    try {
+      return readXls(input.buffer)
+    } catch (e) {
+      throw unreadable(input, e instanceof XlsUnreadable ? e.message : (e as Error).message)
+    }
+  }
   const wb = new Workbook()
   const isCsv = input.mimeType.includes('csv') || input.fileName.toLowerCase().endsWith('.csv')
   try {
@@ -253,6 +339,7 @@ async function readSheets(input: ExtractInput): Promise<Sheet[]> {
         parserOptions: { delimiter: delimiterOf(text) },
       })
     } else {
+      assertZipWithinLimits(input.buffer)
       await wb.xlsx.load(input.buffer as unknown as ArrayBuffer)
     }
   } catch (e) {
@@ -287,12 +374,32 @@ const COLUMN = {
     /^(?:total(?:\s+price)?|line\s+(?:total|amount)|ext(?:ended|\.)?(?:\s+(?:price|amount|total|cost))?|amount)$/,
   described: /^(?:(?:item|product)\s+(?:description|name)|description(?:\s+of\s+goods)?)$/,
   takings: /^(?:(?:net|gross)\s+)?(?:sales|amount|revenue)$|^total(?:\s+sales)?$/,
+  vendor: /^(?:vendor|supplier|distributor|seller)(?:\s+name)?$/,
+  invoiceNumber: /^(?:invoice|inv\.?)(?:\s*(?:#|no\.?|num(?:ber)?))?$/,
+  invoiceDate: /^(?:invoice\s+)?date$/,
   sku: /^(?:sku|item\s*(?:#|no\.?|code|number)|product\s+code|code)$/,
 }
 
+/* "unit_price", "Unit-Price" and "unit price" name the same column */
 function columnOf(cols: Map<string, number>, pattern: RegExp): number | undefined {
-  return [...cols].find(([key]) => pattern.test(key.replace(/\s+/g, ' ')))?.[1]
+  return [...cols].find(([key]) => pattern.test(key.replace(/[\s_-]+/g, ' ').trim()))?.[1]
 }
+
+const NO_QUANTITY =
+  'no quantity column; a sales report needs a column of the portions sold, such as Qty, Quantity, Sold or Items sold'
+
+const namesColumn = (rows: unknown[][], pattern: RegExp) =>
+  rows.some((row) => columnOf(header(row), pattern) !== undefined)
+
+const takingsOnly = (rows: unknown[][]) =>
+  !namesColumn(rows, COLUMN.quantity) &&
+  rows.some((row) => {
+    const cols = header(row)
+    return (
+      columnOf(cols, COLUMN.dish) !== undefined &&
+      (columnOf(cols, COLUMN.takings) !== undefined || columnOf(cols, COLUMN.price) !== undefined)
+    )
+  })
 
 const DATE_COLUMNS = ['date', 'sale date', 'sales date', 'business date', 'day']
 
@@ -326,19 +433,45 @@ function preambleDay(rows: unknown[][]): string | undefined {
   return undefined
 }
 
-export async function parseSalesTables(input: ExtractInput, guess = true): Promise<SalesPayload[]> {
+async function salesTables(
+  input: ExtractInput,
+): Promise<{ payloads: SalesPayload[]; uncounted: string[] }> {
   const sheets = (await readSheets(input)).filter((s) => s.rows.length > 0)
+  if (!sheets.some((s) => namesColumn(s.rows, COLUMN.quantity))) {
+    throw unreadable(input, NO_QUANTITY)
+  }
   const labelled = sheets.filter((s) => salesHeaderAt(s.rows) !== -1)
-  if (labelled.length === 0 && !guess) return []
+  const uncounted = sheets.filter((s) => takingsOnly(s.rows)).map((s) => s.name)
+  if (labelled.length === 0) return { payloads: [], uncounted }
   const byDay = new Map<string, SalesLine[]>()
-  for (const sheet of labelled.length > 0 ? labelled : sheets.slice(0, 1)) {
-    const headerAt = labelled.length > 0 ? salesHeaderAt(sheet.rows) : 0
+  for (const sheet of labelled) {
+    const headerAt = salesHeaderAt(sheet.rows)
     salesOfSheet(sheet.rows.slice(headerAt), preambleDay(sheet.rows.slice(0, headerAt)), byDay)
   }
-  if (byDay.size === 0) return [{ kind: 'sales', items: [] }]
-  return [...byDay].map(([date, items]) =>
-    date ? { kind: 'sales', date, items } : { kind: 'sales', items },
-  )
+  const payloads: SalesPayload[] =
+    byDay.size === 0
+      ? [{ kind: 'sales', items: [] }]
+      : [...byDay].map(([date, items]) =>
+          date ? { kind: 'sales', date, items } : { kind: 'sales', items },
+        )
+  return { payloads, uncounted }
+}
+
+export async function parseSalesTables(input: ExtractInput): Promise<SalesPayload[]> {
+  return (await salesTables(input)).payloads
+}
+
+async function salesResults(input: ExtractInput, readBy: ReadBy): Promise<ExtractionResult[]> {
+  const { payloads, uncounted } = await salesTables(input)
+  return [
+    ...resultsOf(payloads, readBy),
+    ...uncounted.map((sheet) => ({
+      payload: { kind: 'sales' as const, items: [] },
+      confidence: null,
+      readBy,
+      refused: `Could not read ${input.fileName}, sheet ${sheet}: ${NO_QUANTITY}`,
+    })),
+  ]
 }
 
 function salesOfSheet(
@@ -349,7 +482,8 @@ function salesOfSheet(
   if (rows.length === 0) return
   const cols = header(rows[0])
   const nameCol = columnOf(cols, COLUMN.dish) ?? 0
-  const qtyCol = columnOf(cols, COLUMN.quantity) ?? 1
+  const qtyCol = columnOf(cols, COLUMN.quantity)
+  if (qtyCol === undefined) return
   const takingsCol = columnOf(cols, COLUMN.takings)
   const priceCol = columnOf(cols, COLUMN.price) ?? (takingsCol === undefined ? 2 : undefined)
   const dateCol = DATE_COLUMNS.map((c) => cols.get(c)).find((i) => i !== undefined)
@@ -400,13 +534,49 @@ function invoiceHeaderAt(rows: unknown[][]): number {
 export async function parseInvoiceTables(input: ExtractInput): Promise<InvoicePayload[]> {
   const read = (await readSheets(input))
     .filter((s) => invoiceHeaderAt(s.rows) !== -1)
-    .map((s) => invoiceOfSheet(s.rows))
+    .flatMap((s) => invoicesOfSheet(s.rows))
     .filter((payload) => payload.items.length > 0)
   return read.length > 0 ? read : [{ kind: 'invoice', items: [] }]
 }
 
 export async function parseInvoiceTable(input: ExtractInput): Promise<InvoicePayload> {
   return (await parseInvoiceTables(input))[0]
+}
+
+/* A vendor's export may state the paper on every row, and hold several papers one after another */
+function papersOf(rows: unknown[][], headerAt: number) {
+  const cols = header(rows[headerAt])
+  const at = {
+    vendorName: columnOf(cols, COLUMN.vendor),
+    number: columnOf(cols, COLUMN.invoiceNumber),
+    invoiceDate: columnOf(cols, COLUMN.invoiceDate),
+  }
+  const papers = new Map<string, { stated: Partial<InvoicePayload>; rows: unknown[][] }>()
+  const last = { vendorName: '', number: '', invoiceDate: '' }
+  for (const row of rows.slice(headerAt + 1)) {
+    for (const key of ['vendorName', 'number', 'invoiceDate'] as const) {
+      const col = at[key]
+      const cell = col === undefined ? '' : dayIn(row[col])
+      if (cell) last[key] = key === 'invoiceDate' ? (numericDay(cell) ?? cell) : cell
+    }
+    const key = JSON.stringify(last)
+    const paper = papers.get(key) ?? {
+      stated: Object.fromEntries(Object.entries(last).filter(([, value]) => value)),
+      rows: [] as unknown[][],
+    }
+    paper.rows.push(row)
+    papers.set(key, paper)
+  }
+  return [...papers.values()]
+}
+
+function invoicesOfSheet(rows: unknown[][]): InvoicePayload[] {
+  const headerAt = invoiceHeaderAt(rows)
+  return papersOf(rows, headerAt).map(({ stated, rows: own }) => {
+    const read = invoiceOfSheet([...rows.slice(0, headerAt + 1), ...own])
+    const { items, ...paper } = read
+    return { ...paper, ...stated, items }
+  })
 }
 
 function invoiceOfSheet(rows: unknown[][]): InvoicePayload {
@@ -421,7 +591,15 @@ function invoiceOfSheet(rows: unknown[][]): InvoicePayload {
   const skuCol = columnOf(cols, COLUMN.sku)
 
   const items: InvoiceLine[] = []
+  let total: number | undefined
   for (const row of rows.slice(headerAt + 1)) {
+    if (total === undefined) {
+      const printed = printedTotal(row)
+      if (printed !== undefined) {
+        total = printed
+        continue
+      }
+    }
     const rawName = String(row[nameCol] ?? '').trim()
     if (!rawName || isSummaryRow(rawName) || sameText(rawName, rows[headerAt][nameCol])) continue
     if (
@@ -432,18 +610,22 @@ function invoiceOfSheet(rows: unknown[][]): InvoicePayload {
       continue
     const lineTotal = totalCol === undefined ? undefined : stated(row[totalCol])
     const sku = skuCol === undefined ? '' : String(row[skuCol] ?? '').trim()
-    const priceUnit = unitAfter(row[priceCol], true)
-    const unit =
+    const priceUnit = tableUnit(unitAfter(row[priceCol], true))
+    const unit = tableUnit(
       (unitCol === undefined ? '' : String(row[unitCol] ?? '').trim()) ||
-      unitAfter(row[qtyCol], false) ||
-      priceUnit
+        unitAfter(row[qtyCol], false) ||
+        priceUnit,
+    )
+    const unitPrice = priceCol === -1 ? undefined : pricedPer(num(row[priceCol]), priceUnit, unit)
     items.push({
       rawName,
       ...(sku ? { sku } : {}),
       quantity: num(row[qtyCol]),
       unit,
-      unitPrice: pricedPer(num(row[priceCol]), priceUnit, unit),
+      ...(typeof unitPrice === 'number' ? { unitPrice } : {}),
+      ...(unitPrice === null ? { priceUnit } : {}),
       ...(lineTotal === undefined ? {} : { lineTotal }),
+      ...(CHARGE.test(rawName) ? { kind: 'charge' as const } : {}),
     })
   }
 
@@ -463,6 +645,7 @@ function invoiceOfSheet(rows: unknown[][]): InvoicePayload {
     ...(vendorName ? { vendorName } : {}),
     ...(number ? { number } : {}),
     ...(invoiceDate ? { invoiceDate } : {}),
+    ...(total === undefined ? {} : { total }),
     items,
   }
 }
@@ -514,18 +697,144 @@ function labelledPreamble(rows: unknown[][]) {
 
 /* ===== Reading a file into text the model can be given ===== */
 
+const REMOVED = '<w:removed/>'
+const DELETED = /<w:del\b[^>]*\/>|<w:del\b[^>]*>[\s\S]*?<\/w:del>/g
+const RUN = /<w:r(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/w:r>/g
+const PARAGRAPH = /<w:p(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/w:p>/g
+
+const switchedOn = (props: string, name: string) => {
+  const found = new RegExp(`<w:${name}\\b([^>]*)>`).exec(props)
+  return !!found && !/w:val="(?:false|0|off)"/.test(found[1])
+}
+
+function unseen(run: string): boolean {
+  const own = run.replace(/<w:rPrChange\b[\s\S]*?<\/w:rPrChange>/g, '')
+  const props = /<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/.exec(own)?.[1] ?? ''
+  return switchedOn(props, 'vanish') || switchedOn(props, 'strike')
+}
+
+const withoutUnseen = (xml: string) =>
+  xml.replace(DELETED, '').replace(RUN, (run) => (unseen(run) ? '' : run))
+
+const seenParagraphs = (xml: string) =>
+  xml.replace(PARAGRAPH, (paragraph) => {
+    const kept = withoutUnseen(paragraph)
+    if (kept === paragraph) return paragraph
+    return kept.replace(/<[^>]+>/g, '').trim() ? kept : REMOVED
+  })
+
+/* Word draws the numbers of an automatic list itself; they are not in the text. A recipe typed as a numbered list
+ * ("1" + Tab + "cup sugar" with the 1 made by Word) would reach the model as "cup sugar". The numbers are written
+ * into each listed paragraph as Word would show them. */
+type ListLevel = { format: string; text: string; start: number }
+
+function listLevels(numbering: string) {
+  const abstractOf = new Map<string, string>()
+  for (const m of numbering.matchAll(
+    /<w:num w:numId="(\d+)"[^>]*>[\s\S]*?<w:abstractNumId w:val="(\d+)"\s*\/>/g,
+  ))
+    abstractOf.set(m[1], m[2])
+  const levels = new Map<string, ListLevel>()
+  for (const a of numbering.matchAll(
+    /<w:abstractNum\b[^>]*w:abstractNumId="(\d+)"[\s\S]*?<\/w:abstractNum>/g,
+  )) {
+    for (const l of a[0].matchAll(/<w:lvl w:ilvl="(\d+)"[\s\S]*?<\/w:lvl>/g)) {
+      levels.set(`${a[1]}:${l[1]}`, {
+        format: /<w:numFmt w:val="(\w+)"/.exec(l[0])?.[1] ?? 'decimal',
+        text: /<w:lvlText w:val="([^"]*)"/.exec(l[0])?.[1] ?? '%1',
+        start: Number(/<w:start w:val="(\d+)"/.exec(l[0])?.[1] ?? 1),
+      })
+    }
+  }
+  return (numId: string, level: string) => levels.get(`${abstractOf.get(numId)}:${level}`)
+}
+
+function roman(n: number): string {
+  const marks: [number, string][] = [
+    [1000, 'M'],
+    [900, 'CM'],
+    [500, 'D'],
+    [400, 'CD'],
+    [100, 'C'],
+    [90, 'XC'],
+    [50, 'L'],
+    [40, 'XL'],
+    [10, 'X'],
+    [9, 'IX'],
+    [5, 'V'],
+    [4, 'IV'],
+    [1, 'I'],
+  ]
+  let out = ''
+  let left = n
+  for (const [value, mark] of marks)
+    while (left >= value) {
+      out += mark
+      left -= value
+    }
+  return out
+}
+
+function listLabel(n: number, format: string): string {
+  if (format === 'bullet') return '•'
+  if (format === 'none') return ''
+  if (format === 'lowerLetter') return String.fromCharCode(96 + (((n - 1) % 26) + 1))
+  if (format === 'upperLetter') return String.fromCharCode(64 + (((n - 1) % 26) + 1))
+  if (format === 'lowerRoman') return roman(n).toLowerCase()
+  if (format === 'upperRoman') return roman(n)
+  return String(n)
+}
+
+function withListNumbers(xml: string, numbering: string): string {
+  if (!numbering) return xml
+  const levelOf = listLevels(numbering)
+  const counters = new Map<string, number>()
+  return xml.replace(/<w:p\b(?:[^>]*\/>|[\s\S]*?<\/w:p>)/g, (paragraph) => {
+    const numId = /<w:numId w:val="(\d+)"/.exec(paragraph)?.[1]
+    if (!numId || numId === '0') return paragraph
+    const ilvl = /<w:ilvl w:val="(\d+)"/.exec(paragraph)?.[1] ?? '0'
+    const level = levelOf(numId, ilvl) ?? { format: 'decimal', text: '%1', start: 1 }
+    const key = `${numId}:${ilvl}`
+    counters.set(key, (counters.get(key) ?? level.start - 1) + 1)
+    for (const k of [...counters.keys()])
+      if (k.startsWith(`${numId}:`) && Number(k.split(':')[1]) > Number(ilvl)) counters.delete(k)
+    const label = level.text
+      .replace(/%(\d)/g, (_, d: string) => {
+        const at = `${numId}:${Number(d) - 1}`
+        const lv = levelOf(numId, String(Number(d) - 1)) ?? level
+        return listLabel(counters.get(at) ?? lv.start, lv.format)
+      })
+      .trim()
+    if (!label) return paragraph
+    return paragraph.replace(
+      /<w:p\b[^>]*>/,
+      (open) => `${open}<w:r><w:t xml:space="preserve">${label} </w:t></w:r>`,
+    )
+  })
+}
+
+const LINE_BREAK = /<w:(?:br|cr)\b(?![^>]*w:type="(?:page|column)")[^>]*\/>/g
+
 export async function docxToText(input: ExtractInput): Promise<string> {
   let xml: string | undefined
+  let numbering: string
   try {
+    assertZipWithinLimits(input.buffer)
     const zip = await JSZip.loadAsync(input.buffer)
     xml = await zip.file('word/document.xml')?.async('string')
+    numbering = (await zip.file('word/numbering.xml')?.async('string')) ?? ''
   } catch (e) {
     throw unreadable(input, (e as Error).message)
   }
   if (!xml) throw unreadable(input, 'no word/document.xml inside')
-  let body = xml
+  // a line break typed inside a paragraph (Shift+Enter) separates two printed lines
+  xml = withListNumbers(xml, numbering).replace(LINE_BREAK, '<w:t>\n</w:t>')
+  let body = withoutUnseen(seenParagraphs(xml))
   for (let inner = INNERMOST_TABLE; inner.test(body);)
-    body = body.replace(inner, (table) => `<w:p >${tableRows(table)}</w:p>`)
+    body = body.replace(inner, (table) => {
+      const rows = tableRows(table)
+      return rows || !table.includes(REMOVED) ? `<w:p >${rows}</w:p>` : REMOVED
+    })
   return body
     .replace(/<w:p[ >]/g, '\n<w:p ')
     .replace(/<w:tab\b[^>]*\/>/g, '\t')
@@ -549,7 +858,10 @@ const linesOf = (cell: string) =>
 function tableRows(table: string): string {
   const out: string[] = []
   for (const [row] of table.matchAll(/<w:tr\b[\s\S]*?<\/w:tr>/g)) {
-    const cells = [...row.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)].map(([cell]) => linesOf(cell))
+    const cells = [...row.matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)]
+      .map(([cell]) => cell)
+      .filter((cell) => !cell.includes(REMOVED) || /<w:p\b/.test(cell))
+      .map(linesOf)
     const depth = Math.max(0, ...cells.map((lines) => lines.length))
     for (let i = 0; i < depth; i++) {
       const line = cells
@@ -661,19 +973,10 @@ export async function textChunks(
   maxParts = MAX_PARTS,
 ): Promise<string[]> {
   if (!looksTabular(input)) return [await textFor(input)]
-  const pieces = (await readSheets(input))
+  const parts = (await readSheets(input))
     .filter((s) => s.rows.some((row) => row.some((cell) => String(cell ?? '').trim())))
     .flatMap((s) => sheetParts(s, budget))
-  const parts: string[] = []
-  for (const piece of pieces) {
-    const last = parts[parts.length - 1]
-    if (last !== undefined && last.length + 2 + piece.length <= budget) {
-      parts[parts.length - 1] = `${last}\n\n${piece}`
-    } else {
-      parts.push(piece)
-    }
-  }
-  if (parts.length > maxParts) {
+  if (parts.reduce((sum, part) => sum + part.length, 0) > budget * maxParts) {
     throw unreadable(
       input,
       'it is too large to read in one upload; split it into smaller workbooks',
@@ -687,33 +990,34 @@ export async function textChunks(
 @Injectable()
 export class StubExtractor implements DocumentExtractor {
   async extract(input: ExtractInput): Promise<ExtractionResult[]> {
+    const readBy = readLocally('stub')
     if (looksTabular(input)) {
       if (input.type === 'sales') {
-        return (await parseSalesTables(input)).map((payload) => ({ payload, confidence: null }))
+        return salesResults(input, readBy)
       }
       if (input.type === 'invoice') {
-        return (await parseInvoiceTables(input)).map((payload) => ({ payload, confidence: null }))
+        return resultsOf(await parseInvoiceTables(input), readBy)
       }
     }
 
-    const fromJson = this.tryJson(input)
+    const fromJson = this.tryJson(input, readBy)
     if (fromJson) return fromJson
 
     if (!MODEL_READS.test(input.mimeType)) {
       throw unreadable(input, 'no extraction model is configured for this format')
     }
-    return [{ payload: canned(input.type), confidence: 0.5 }]
+    return [{ payload: canned(input.type), confidence: 0.5, readBy }]
   }
 
-  private tryJson(input: ExtractInput): ExtractionResult[] | null {
+  private tryJson(input: ExtractInput, readBy: ReadBy): ExtractionResult[] | null {
     if (!input.mimeType.includes('json') && !/\.json$/i.test(input.fileName)) return null
     try {
       const parsed = JSON.parse(input.buffer.toString('utf8')) as unknown
       const list = Array.isArray(parsed) ? parsed : [parsed]
-      const results = list
-        .filter((p): p is ExtractionPayload => !!p && (p as ExtractionPayload).kind === input.type)
-        .map((payload) => ({ payload, confidence: null }))
-      return results.length ? results : null
+      const payloads = list.filter(
+        (p): p is ExtractionPayload => !!p && (p as ExtractionPayload).kind === input.type,
+      )
+      return payloads.length ? resultsOf(payloads, readBy) : null
     } catch {
       return null
     }
@@ -736,7 +1040,7 @@ function answerOf(source: string, text: string): unknown {
   try {
     return JSON.parse(text)
   } catch (e) {
-    throw new ExtractionRefused(
+    throw new CutShort(
       `${source} answered with values that could not be read: ${(e as Error).message}`,
     )
   }
@@ -747,6 +1051,11 @@ export interface ModelConfig {
   model: string
   effort?: 'low' | 'medium' | 'high'
   fetch?: typeof fetch
+  pdf?: PdfReader
+  run?: Run
+  /* how long to wait before asking a busy or briefly unavailable model again (tests set no wait) */
+  retryWaitMs?: number[]
+  trace?: (step: string, detail: Record<string, unknown>) => void
 }
 
 const RECIPE_FIELDS = {
@@ -777,6 +1086,8 @@ const RESPONSE_SCHEMAS: Record<DocumentType, object> = {
       vendorName: { type: 'STRING' },
       number: { type: 'STRING' },
       invoiceDate: { type: 'STRING' },
+      subtotal: { type: 'NUMBER' },
+      total: { type: 'NUMBER' },
       items: {
         type: 'ARRAY',
         items: {
@@ -788,8 +1099,9 @@ const RESPONSE_SCHEMAS: Record<DocumentType, object> = {
             unit: { type: 'STRING' },
             unitPrice: { type: 'NUMBER' },
             lineTotal: { type: 'NUMBER' },
+            kind: { type: 'STRING', enum: ['product', 'charge', 'credit'] },
           },
-          required: ['rawName', 'quantity', 'unit', 'unitPrice'],
+          required: ['rawName', 'quantity', 'unit'],
         },
       },
     },
@@ -846,13 +1158,24 @@ const RESPONSE_SCHEMAS: Record<DocumentType, object> = {
   },
 }
 
+const RECIPE_READ =
+  'Extract this recipe as JSON: its name, how many portions it makes if the document states it, the yield quantity and unit if stated, and one entry per ingredient with the ingredient name exactly as written, the quantity as a number and the measurement unit as the line writes it, or an empty unit when the line states none; never choose a unit the line does not write. When one printed line or sentence lists several ingredients (separated by commas, "and", "+" or a colon after a component name, for example Sauce: 1 cup soy, 2 tbsp honey, 1 tsp salt), return one entry for each ingredient, each with its own name, quantity and unit. When the quantity is a range or a choice (2 or 4, 2-3, 1 to 2), give its first figure as the quantity and copy the quantity exactly as written into quantityText; otherwise leave quantityText out. A line the paper gives no amount keeps its name, with no quantity and the phrase as written (to taste, to fry, for garnish) in note, or no note when there is none; never drop such a line and never write 0 for it.'
+
+const RECIPE_COMPONENTS =
+  ' A component the file writes out with an ingredient list of its own (a sauce, dressing, dough or garnish) belongs to the recipe that uses it: return it under the subRecipes of that recipe, never as a separate entry in "documents", and keep a line for it among the items of that recipe, named as the component is named, with the quantity printed on that line, or no quantity if none is printed.'
+
+const RECIPE_ENTRY =
+  ' One entry is one dish or one preparation printed with an ingredient list of its own. A heading that only groups what is printed under it (a course, a chapter, a menu section, or the event, menu or collection the file is named after) is not a recipe: it gets no entry, and each dish printed under it is returned as its own entry, with its components under its own subRecipes.'
+
+const RECIPE_LISTED =
+  ' Return only lines printed in an ingredient list; never add an ingredient that is only mentioned in the method or that the document does not list; if there is no ingredient list return no items.'
+
 const PROMPTS: Record<DocumentType, string> = {
   invoice:
-    "Extract this vendor invoice as JSON. Keep each line item's raw ingredient name exactly as written. Quantities, units and unit prices are numbers; unit is the purchase unit (kg, l, case, each). Give sku only when the line prints an item code of its own, and lineTotal only when the line states its own total; copy both as written rather than recomputing or inventing them. Subtotal, tax and total rows are not line items and produce no line. Give invoiceDate as YYYY-MM-DD.",
+    "Extract this vendor invoice as JSON. Keep each line item's raw ingredient name exactly as written. Quantities, units and unit prices are numbers; unit is copied exactly as printed in the unit-of-measure column (for example CS, EA, LB). Give sku only when the line prints an item code of its own, unitPrice only when the line prints a price per unit, and lineTotal only when the line states its own total; copy them as written rather than recomputing or inventing them. Subtotal, tax and total rows are not line items and produce no line; copy the printed subtotal into subtotal and the printed invoice total into total when the paper states them, and leave them out otherwise. Give kind charge for a line that is a charge rather than goods (a fuel surcharge, delivery fee, deposit, freight or a levy), and kind product for goods. Give invoiceDate as YYYY-MM-DD.",
   sales:
     'Extract this sales report as JSON: the date of the sales it reports as YYYY-MM-DD, and one line per menu item sold, with the item name exactly as written, the quantity sold and the unit selling price as numbers. Lines that are not a menu item (category or department totals, taxes, discounts, tips, payments, deposits) produce no line.',
-  recipe:
-    'Extract this recipe as JSON: its name, how many portions it makes, the yield quantity and unit if stated, and one entry per ingredient with the ingredient name exactly as written, the quantity as a number and the measurement unit. When the quantity is a range or a choice (2 or 4, 2-3, 1 to 2), give its first figure as the quantity and copy the quantity exactly as written into quantityText; otherwise leave quantityText out. A line the paper gives no amount keeps its name, with no quantity and the phrase as written (to taste, to fry, for garnish) in note, or no note when there is none; never drop such a line and never write 0 for it. A component the file writes out with an ingredient list of its own (a sauce, dressing, dough or garnish) belongs to the recipe that uses it: return it under the subRecipes of that recipe, never as a separate entry in "documents", and keep a line for it among the items of that recipe, named as the component is named, with the quantity the recipe uses.',
+  recipe: `${RECIPE_READ}${RECIPE_COMPONENTS}${RECIPE_ENTRY}${RECIPE_LISTED}`,
   menu: 'Extract this menu as JSON: the name the menu prints for itself, if any, and one entry per dish with the dish name exactly as written, its selling price as a number, and the menu section it is listed under if the menu has sections.',
 }
 
@@ -862,16 +1185,47 @@ async function textParts(input: ExtractInput): Promise<string[] | null> {
   return MODEL_READS.test(input.mimeType) ? null : textChunks(input)
 }
 
+async function requestsOf(input: ExtractInput, readPdf: PdfReader): Promise<Piece[][]> {
+  const texts = await textParts(input)
+  if (texts) return texts.map((text): Piece[] => [{ kind: 'text', text }])
+  const whole: Piece = { kind: 'file', mimeType: input.mimeType, data: input.buffer }
+  if (input.mimeType !== 'application/pdf') return [[whole]]
+  const pdf = await readPdf(input.buffer)
+  if (!pdf || pdf.photos.length === 0) return [[whole]]
+  const photos = pdf.photos.map((photo): Piece => ({ kind: 'photo', ...photo }))
+  return [pdf.text ? [whole, ...photos] : photos]
+}
+
+function geminiPart(piece: Piece): object {
+  if (piece.kind === 'text') return { text: piece.text }
+  const inline = { inline_data: { mime_type: piece.mimeType, data: piece.data.toString('base64') } }
+  return piece.kind === 'photo'
+    ? { ...inline, media_resolution: { level: 'MEDIA_RESOLUTION_MEDIUM' } }
+    : inline
+}
+
+function claudePart(piece: Piece): object {
+  if (piece.kind === 'text') return { type: 'text', text: piece.text }
+  const source = { type: 'base64', media_type: piece.mimeType, data: piece.data.toString('base64') }
+  return piece.kind === 'file' && piece.mimeType === 'application/pdf'
+    ? { type: 'document', source }
+    : { type: 'image', source }
+}
+
 function tabular(input: ExtractInput): Promise<ExtractionResult[]> | null {
   if (!looksTabular(input)) return null
+  const readBy = readLocally('spreadsheet')
   if (input.type === 'sales') {
-    return parseSalesTables(input, false).then((payloads) =>
-      payloads.filter((p) => p.items.length > 0).map((payload) => ({ payload, confidence: null })),
+    return salesResults(input, readBy).then((results) =>
+      results.filter((r) => r.refused || (r.payload as SalesPayload).items.length > 0),
     )
   }
   if (input.type === 'invoice') {
     return parseInvoiceTables(input).then((payloads) =>
-      payloads.filter((p) => p.items.length > 0).map((payload) => ({ payload, confidence: null })),
+      resultsOf(
+        payloads.filter((p) => p.items.length > 0),
+        readBy,
+      ),
     )
   }
   return null
@@ -884,8 +1238,15 @@ const WHAT: Record<DocumentType, string> = {
   menu: 'menu',
 }
 
+const A_DOCUMENT: Record<DocumentType, string> = {
+  invoice: 'an invoice',
+  sales: 'a sales report',
+  recipe: 'a recipe',
+  menu: 'a menu',
+}
+
 function instruction(type: DocumentType, workbook: boolean): string {
-  const base = `${PROMPTS[type]} A single file may hold more than one; return each as a separate entry in "documents".`
+  const base = `${PROMPTS[type]} A single file may hold more than one; return each as a separate entry in "documents". When the file is not ${A_DOCUMENT[type]} at all, return no entry in "documents" and set "notThisType" to one sentence saying what the file is instead; otherwise leave "notThisType" null.`
   if (!workbook) return base
   return `${base} The text comes from a workbook, one sheet after another under "Sheet:" headings. Sheets that hold no ${WHAT[type]} (a table of contents, stock counts, order guides, schedules) produce no entry.`
 }
@@ -893,18 +1254,27 @@ function instruction(type: DocumentType, workbook: boolean): string {
 function documentsSchema(type: DocumentType): object {
   return {
     type: 'OBJECT',
-    properties: { documents: { type: 'ARRAY', items: RESPONSE_SCHEMAS[type] } },
+    properties: {
+      documents: { type: 'ARRAY', items: RESPONSE_SCHEMAS[type] },
+      notThisType: { type: 'STRING', nullable: true },
+    },
     required: ['documents'],
   }
 }
 
-function asResults(type: DocumentType, parsed: unknown, source: string): ExtractionResult[] {
-  const documents = (parsed as { documents?: unknown } | null)?.documents
+export const PROMPT_VERSION = '2026-11-16.1'
+
+function asResults(type: DocumentType, parsed: unknown, source: string): ExtractionPayload[] {
+  const answer = parsed as { documents?: unknown; notThisType?: unknown } | null
+  const documents = answer?.documents
   if (!Array.isArray(documents)) throw new ExtractionRefused(`${source} returned no documents`)
-  return documents.map((d) => ({
-    payload: { ...(d as Record<string, unknown>), kind: type } as ExtractionPayload,
-    confidence: null,
-  }))
+  const reason = typeof answer?.notThisType === 'string' ? answer.notThisType.trim() : ''
+  if (documents.length === 0 && reason) {
+    throw new NotThisType(`This file is not ${A_DOCUMENT[type]}: ${reason}`)
+  }
+  return documents.map(
+    (d) => ({ ...(d as Record<string, unknown>), kind: type }) as ExtractionPayload,
+  )
 }
 
 export function jsonSchema(schema: unknown): unknown {
@@ -918,6 +1288,169 @@ export function jsonSchema(schema: unknown): unknown {
   )
 }
 
+const PARALLEL_PARTS = 4
+
+async function inParallel<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  let failed = false
+  const lane = async () => {
+    while (!failed && next < items.length) {
+      const at = next++
+      try {
+        out[at] = await work(items[at])
+      } catch (e) {
+        failed = true
+        throw e
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+  return out
+}
+
+interface Reading {
+  payloads: ExtractionPayload[]
+  inputTokens: number
+  outputTokens: number
+}
+
+function readOf(
+  model: string,
+  readings: Reading[],
+  promptVersion = PROMPT_VERSION,
+): ExtractionResult[] {
+  const readBy: ReadBy = {
+    model,
+    promptVersion,
+    inputTokens: readings.reduce((sum, r) => sum + r.inputTokens, 0),
+    outputTokens: readings.reduce((sum, r) => sum + r.outputTokens, 0),
+  }
+  return readings.flatMap((r) => resultsOf(r.payloads, readBy))
+}
+
+async function readEach<T>(
+  parts: readonly T[],
+  read: (part: T) => Promise<Reading>,
+): Promise<Reading[]> {
+  const once = (part: T) =>
+    read(part).catch((e: unknown) => {
+      if (e instanceof CutShort) return read(part)
+      throw e
+    })
+  const reads = await inParallel(parts, PARALLEL_PARTS, (part) =>
+    once(part).catch((e: unknown) => {
+      if (parts.length > 1 && e instanceof NotThisType) return e
+      throw e
+    }),
+  )
+  const readings = reads.filter((r): r is Reading => !(r instanceof NotThisType))
+  const refused = reads.find((r): r is NotThisType => r instanceof NotThisType)
+  if (refused && readings.every((r) => r.payloads.length === 0)) throw refused
+  return readings
+}
+
+/* ===== Recipes and invoices: read by transcription (transcribe.ts) ===== */
+
+const transcribed = (type: DocumentType) => type === 'recipe' || type === 'invoice'
+
+async function largestDocxImage(input: ExtractInput): Promise<Piece | null> {
+  try {
+    assertZipWithinLimits(input.buffer)
+    const zip = await JSZip.loadAsync(input.buffer)
+    const media = Object.keys(zip.files).filter((n) => /^word\/media\/.+\.(png|jpe?g)$/i.test(n))
+    let best: { name: string; data: Buffer } | null = null
+    for (const name of media) {
+      const data = Buffer.from(await zip.file(name)!.async('nodebuffer'))
+      if (!best || data.length > best.data.length) best = { name, data }
+    }
+    return best
+      ? {
+          kind: 'photo',
+          mimeType: /\.png$/i.test(best.name) ? 'image/png' : 'image/jpeg',
+          data: best.data,
+        }
+      : null
+  } catch {
+    return null
+  }
+}
+
+export async function sourceOf(
+  input: ExtractInput,
+  readPdf: PdfReader,
+  run?: Run,
+): Promise<Source> {
+  if (input.mimeType.startsWith('image/'))
+    return {
+      route: 'image',
+      pieces: [{ kind: 'photo', mimeType: input.mimeType, data: input.buffer }],
+      layer: null,
+    }
+  if (input.mimeType === 'application/pdf') {
+    const [layer, pdf] = await Promise.all([pdfLines(input.buffer, run), readPdf(input.buffer)])
+    const photos = (pdf?.photos ?? []).map((photo): Piece => ({ kind: 'photo', ...photo }))
+    return pdfRoute(layer, photos, { kind: 'file', mimeType: input.mimeType, data: input.buffer })
+  }
+  const texts = await textChunks(input)
+  // a Word file that holds only a picture of the recipe is read from the picture
+  if (/\.docx$/i.test(input.fileName) || input.mimeType.includes('wordprocessingml')) {
+    if (texts.join('').replace(/\s/g, '').length < 80) {
+      const image = await largestDocxImage(input)
+      if (image) return { route: 'image', pieces: [image], layer: null }
+    }
+  }
+  // a workbook: one reading per sheet, so a sheet that holds no recipe cannot decide for the others
+  const pieces = looksTabular(input) ? texts.flatMap((t) => t.split(/\n\n(?=Sheet: )/)) : texts
+  return { route: 'lines', texts: pieces, typed: true }
+}
+
+const titleOf = (fileName: string) =>
+  fileName
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_]+/g, ' ')
+    .trim()
+    .slice(0, 160) || 'Imported recipe'
+
+async function readTranscribed(
+  input: ExtractInput,
+  ask: Ask,
+  model: string,
+  readPdf: PdfReader,
+  run?: Run,
+): Promise<ExtractionResult[]> {
+  const recipe = input.type === 'recipe'
+  const t = await transcribe(await sourceOf(input, readPdf, run), recipe, ask)
+  const payloads = (recipe
+    ? recipesOf(t, titleOf(input.fileName))
+    : invoicesOf(t)) as unknown as ExtractionPayload[]
+  if (payloads.length === 0) {
+    const other = readAsOther(t, recipe)
+    if (other) throw new NotThisType(`This file is not ${A_DOCUMENT[input.type]}: ${other}`)
+  }
+  return readOf(model, [{ payloads, inputTokens: t.inputTokens, outputTokens: t.outputTokens }])
+}
+
+const RETRY_STATUS = new Set([429, 500, 502, 503, 504])
+const RETRY_WAIT_MS = [3000, 9000]
+
+/* A busy or briefly unavailable model is asked again twice before the job fails over to the queue's retries. */
+async function withRetries(
+  call: () => Promise<Response>,
+  waits = RETRY_WAIT_MS,
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await call()
+    if (res.ok || !RETRY_STATUS.has(res.status) || attempt >= waits.length) return res
+    await res.text().catch(() => '')
+    await new Promise((r) => setTimeout(r, waits[attempt]))
+  }
+}
+
 @Injectable()
 export class GeminiExtractor implements DocumentExtractor {
   constructor(private readonly cfg: ModelConfig) {}
@@ -925,222 +1458,94 @@ export class GeminiExtractor implements DocumentExtractor {
   async extract(input: ExtractInput): Promise<ExtractionResult[]> {
     const table = await tabular(input)
     if (table?.length) return table
+    if (transcribed(input.type))
+      return readTranscribed(
+        input,
+        this.transcriber,
+        this.cfg.model,
+        this.cfg.pdf ?? pdfPhotos,
+        this.cfg.run,
+      )
 
-    const texts = await textParts(input)
-    if (!texts) {
-      const data = input.buffer.toString('base64')
-      return this.ask(input.type, { inline_data: { mime_type: input.mimeType, data } }, false)
-    }
-    const results: ExtractionResult[] = []
-    for (const text of texts) {
-      results.push(...(await this.ask(input.type, { text }, looksTabular(input))))
-    }
-    return results
+    const workbook = looksTabular(input)
+    const requests = await requestsOf(input, this.cfg.pdf ?? pdfPhotos)
+    const readings = await readEach(requests, (pieces) =>
+      this.ask(input.type, pieces.map(geminiPart), instruction(input.type, workbook)),
+    )
+    return readOf(this.cfg.model, readings)
   }
 
-  private async ask(
-    type: DocumentType,
-    file: object,
-    workbook: boolean,
-  ): Promise<ExtractionResult[]> {
+  /* one transcription call; a cut-short answer is asked once more */
+  private readonly transcriber: Ask = async (system, pieces, schema, thinking) => {
+    const once = () =>
+      this.answer(pieces.map(geminiPart), schema, { system, thinking, maxOutputTokens: 32768 })
+    return once().catch((e: unknown) => {
+      if (e instanceof CutShort) return once()
+      throw e
+    }) as Promise<Answer>
+  }
+
+  private async ask(type: DocumentType, files: object[], prompt: string): Promise<Reading> {
+    const said = await this.answer([{ text: prompt }, ...files], documentsSchema(type))
+    return {
+      payloads: asResults(type, said.parsed, 'Gemini'),
+      inputTokens: said.inputTokens,
+      outputTokens: said.outputTokens,
+    }
+  }
+
+  private async answer(
+    parts: object[],
+    schema: object,
+    options: { system?: string; thinking?: 'minimal' | 'low'; maxOutputTokens?: number } = {},
+  ) {
     const body = {
-      contents: [{ role: 'user', parts: [{ text: instruction(type, workbook) }, file] }],
+      ...(options.system ? { systemInstruction: { parts: [{ text: options.system }] } } : {}),
+      contents: [{ role: 'user', parts }],
       generationConfig: {
         responseMimeType: 'application/json',
-        responseSchema: documentsSchema(type),
-        temperature: 0,
-        maxOutputTokens: 16384,
+        responseSchema: schema,
+        thinkingConfig: { thinkingLevel: options.thinking ?? 'low' },
+        maxOutputTokens: options.maxOutputTokens ?? 16384,
       },
     }
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.cfg.model}:generateContent?key=${this.cfg.apiKey}`
-    const res = await (this.cfg.fetch ?? fetch)(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
-    })
+    const res = await withRetries(
+      () =>
+        (this.cfg.fetch ?? fetch)(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+        }),
+      this.cfg.retryWaitMs,
+    )
     if (!res.ok) throw refusedBy('Gemini', res.status, await res.text().catch(() => ''))
     const data = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[]
+      candidates?: {
+        finishReason?: string
+        content?: { parts?: { text?: string; thought?: boolean }[] }
+      }[]
+      usageMetadata?: {
+        promptTokenCount?: number
+        candidatesTokenCount?: number
+        thoughtsTokenCount?: number
+      }
     }
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text
+    const text = (data.candidates?.[0]?.content?.parts ?? [])
+      .filter((part) => !part.thought && part.text)
+      .map((part) => part.text)
+      .join('')
+    if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS')
+      throw new CutShort('Gemini reached its token limit, so the answer was cut short')
     if (!text) throw new Error('Gemini returned no content')
-    return asResults(type, answerOf('Gemini', text), 'Gemini')
-  }
-}
-
-export interface PairConfig {
-  apiKey: string
-  draftModel: string
-  reviewModel: string
-  fetch?: typeof fetch
-  warn?: (message: string) => void
-}
-
-type Corrections = {
-  add?: unknown[]
-  remove?: unknown[]
-  replace?: { id?: unknown; document?: unknown }[]
-}
-
-function correctionsSchema(type: DocumentType): object {
-  const document = RESPONSE_SCHEMAS[type]
-  return {
-    type: 'OBJECT',
-    properties: {
-      add: { type: 'ARRAY', items: document },
-      remove: { type: 'ARRAY', items: { type: 'INTEGER' } },
-      replace: {
-        type: 'ARRAY',
-        items: {
-          type: 'OBJECT',
-          properties: { id: { type: 'INTEGER' }, document },
-          required: ['id', 'document'],
-        },
-      },
-    },
-    required: ['add', 'remove', 'replace'],
-  }
-}
-
-function reviewInstruction(type: DocumentType, workbook: boolean, draft: unknown[]): string {
-  const numbered = draft.map((d, id) => ({ id, ...(d as Record<string, unknown>) }))
-  return [
-    `You review a draft reading of a restaurant document. This is how the document is to be read: ${instruction(type, workbook)}`,
-    `The DOCUMENT is the source of truth. Find what the DRAFT got wrong: ${WHAT[type]} entries it missed entirely, entries that are not ${WHAT[type]} (a stray letter, a heading or a station name is not one), and lines that are missing, extra, or carry a wrong name, quantity, unit or price. Copy values as the paper writes them; do not invent.`,
-    'Answer with corrections only: "add" holds whole entries the draft missed, each with every line the paper lists for it; "remove" the ids of draft entries that should not be there; "replace" an id with the whole corrected entry. Do not replace an entry only to restate a number with more or fewer digits. A line that names a sub-recipe keeps the sub-recipe\'s name exactly, so the two stay joined. Leave all three empty when the draft is right.',
-    `DRAFT: ${JSON.stringify(numbered)}`,
-  ].join('\n\n')
-}
-
-type Lined = { items?: { rawName?: unknown }[]; subRecipes?: { name?: unknown }[] }
-
-function componentNamesKept(before: unknown, after: unknown): unknown {
-  const was = before as Lined
-  const now = after as Lined
-  if (!Array.isArray(was?.items) || !Array.isArray(now?.items)) return after
-  const subs = new Set(
-    [...(was.subRecipes ?? []), ...(now.subRecipes ?? [])]
-      .map((sub) => (typeof sub?.name === 'string' ? sub.name.trim().toLowerCase() : ''))
-      .filter(Boolean),
-  )
-  const named = (line: { rawName?: unknown } | undefined) =>
-    typeof line?.rawName === 'string' && subs.has(line.rawName.trim().toLowerCase())
-  const items = now.items.map((line, i) => {
-    const old = was.items?.[i]
-    return named(old) && !named(line) ? { ...line, rawName: old!.rawName } : line
-  })
-  return { ...(after as object), items }
-}
-
-function merged(draft: unknown[], corrections: Corrections): unknown[] {
-  const kept = new Map(draft.map((d, id) => [id, d]))
-  for (const r of corrections.replace ?? [])
-    if (typeof r.id === 'number' && kept.has(r.id) && r.document)
-      kept.set(r.id, componentNamesKept(kept.get(r.id), r.document))
-  for (const id of corrections.remove ?? []) if (typeof id === 'number') kept.delete(id)
-  return [...kept.values(), ...(corrections.add ?? [])]
-}
-
-type GeminiAnswer = {
-  candidates?: {
-    finishReason?: string
-    content?: { parts?: { text?: string; thought?: boolean }[] }
-  }[]
-}
-
-async function askGemini(
-  cfg: { apiKey: string; model: string; fetch?: typeof fetch },
-  parts: object[],
-  schema: object,
-): Promise<{ answer: unknown; finished: boolean }> {
-  const body = {
-    contents: [{ role: 'user', parts }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      responseSchema: schema,
-      thinkingConfig: { thinkingLevel: 'low' },
-      maxOutputTokens: 32768,
-    },
-  }
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${cfg.model}:generateContent?key=${cfg.apiKey}`
-  const res = await (cfg.fetch ?? fetch)(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
-  })
-  if (!res.ok) throw refusedBy('Gemini', res.status, await res.text().catch(() => ''))
-  const data = (await res.json()) as GeminiAnswer
-  const candidate = data.candidates?.[0]
-  const text = (candidate?.content?.parts ?? [])
-    .filter((p) => !p.thought && p.text)
-    .map((p) => p.text)
-    .join('')
-  if (!text) throw new Error('Gemini returned no content')
-  return { answer: answerOf('Gemini', text), finished: candidate?.finishReason === 'STOP' }
-}
-
-@Injectable()
-export class PairExtractor implements DocumentExtractor {
-  private readonly logger = new Logger(PairExtractor.name)
-
-  constructor(private readonly cfg: PairConfig) {}
-
-  async extract(input: ExtractInput): Promise<ExtractionResult[]> {
-    const table = await tabular(input)
-    if (table?.length) return table
-
-    const texts = await textParts(input)
-    if (!texts) {
-      const data = input.buffer.toString('base64')
-      return this.read(input.type, { inline_data: { mime_type: input.mimeType, data } }, false)
+    const usage = data.usageMetadata
+    return {
+      parsed: answerOf('Gemini', text),
+      inputTokens: usage?.promptTokenCount ?? 0,
+      outputTokens: (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0),
     }
-    const results: ExtractionResult[] = []
-    for (const text of texts) {
-      results.push(...(await this.read(input.type, { text }, looksTabular(input))))
-    }
-    return results
-  }
-
-  private async read(
-    type: DocumentType,
-    file: object,
-    workbook: boolean,
-  ): Promise<ExtractionResult[]> {
-    const model = (name: string) => ({
-      apiKey: this.cfg.apiKey,
-      model: name,
-      fetch: this.cfg.fetch,
-    })
-    const first = await askGemini(
-      model(this.cfg.draftModel),
-      [{ text: instruction(type, workbook) }, file],
-      documentsSchema(type),
-    )
-    const draft = (first.answer as { documents?: unknown } | null)?.documents
-    if (!Array.isArray(draft)) throw new ExtractionRefused('Gemini returned no documents')
-    let documents = draft
-    try {
-      const ask = () =>
-        askGemini(
-          model(this.cfg.reviewModel),
-          [{ text: reviewInstruction(type, workbook, draft) }, file],
-          correctionsSchema(type),
-        )
-      const check = await ask().catch((e: unknown) => {
-        if (e instanceof ExtractionRefused) throw e
-        return ask()
-      })
-      if (!check.finished) throw new Error('the answer was cut short')
-      documents = merged(draft, check.answer as Corrections)
-    } catch (e) {
-      const message = `The check by ${this.cfg.reviewModel} failed, the draft is kept: ${(e as Error).message}`
-      if (this.cfg.warn) this.cfg.warn(message)
-      else this.logger.warn(message)
-    }
-    return asResults(type, { documents }, 'Gemini')
   }
 }
 
@@ -1149,20 +1554,14 @@ function strictSchema(schema: unknown): unknown {
   const closed = (node: unknown): unknown => {
     if (Array.isArray(node)) return node.map(closed)
     if (!node || typeof node !== 'object') return node
+    // Claude takes plain JSON Schema: Gemini's propertyOrdering is left out
     const { nullable, ...rest } = node as Record<string, unknown>
+    delete rest.propertyOrdering
     const out = Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, closed(v)]))
     if (nullable === true) out.type = [out.type, 'null']
     return out.type === 'object' ? { ...out, additionalProperties: false } : out
   }
   return closed(read)
-}
-
-function claudeFile(input: ExtractInput): object {
-  const data = input.buffer.toString('base64')
-  if (input.mimeType === 'application/pdf') {
-    return { type: 'document', source: { type: 'base64', media_type: input.mimeType, data } }
-  }
-  return { type: 'image', source: { type: 'base64', media_type: input.mimeType, data } }
 }
 
 @Injectable()
@@ -1172,56 +1571,104 @@ export class ClaudeExtractor implements DocumentExtractor {
   async extract(input: ExtractInput): Promise<ExtractionResult[]> {
     const table = await tabular(input)
     if (table?.length) return table
+    if (transcribed(input.type))
+      return readTranscribed(
+        input,
+        this.transcriber,
+        this.cfg.model,
+        this.cfg.pdf ?? pdfPhotos,
+        this.cfg.run,
+      )
 
-    const texts = await textParts(input)
-    if (!texts) return this.ask(input.type, claudeFile(input), false)
-    const results: ExtractionResult[] = []
-    for (const text of texts) {
-      results.push(...(await this.ask(input.type, { type: 'text', text }, looksTabular(input))))
-    }
-    return results
+    const workbook = looksTabular(input)
+    const requests = await requestsOf(input, this.cfg.pdf ?? pdfPhotos)
+    const readings = await readEach(requests, (pieces) =>
+      this.ask(input.type, pieces.map(claudePart), workbook),
+    )
+    return readOf(this.cfg.model, readings)
   }
 
-  private async ask(
-    type: DocumentType,
-    file: object,
-    workbook: boolean,
-  ): Promise<ExtractionResult[]> {
+  private readonly transcriber: Ask = async (system, pieces, schema) => {
+    const once = () =>
+      this.call({
+        system,
+        content: pieces.map(claudePart),
+        schema: strictSchema(schema),
+        maxTokens: 32000,
+      })
+    const said = await once().catch((e: unknown) => {
+      if (e instanceof CutShort) return once()
+      throw e
+    })
+    return {
+      parsed: answerOf('Claude', said.text),
+      inputTokens: said.inputTokens,
+      outputTokens: said.outputTokens,
+    }
+  }
+
+  private async ask(type: DocumentType, files: object[], workbook: boolean): Promise<Reading> {
+    const said = await this.call({
+      content: [...files, { type: 'text', text: instruction(type, workbook) }],
+      schema: strictSchema(documentsSchema(type)),
+      maxTokens: 16000,
+    })
+    return {
+      payloads: asResults(type, answerOf('Claude', said.text), 'Claude'),
+      inputTokens: said.inputTokens,
+      outputTokens: said.outputTokens,
+    }
+  }
+
+  private async call(request: {
+    system?: string
+    content: object[]
+    schema: unknown
+    maxTokens: number
+  }) {
     const body = {
       model: this.cfg.model,
-      max_tokens: 16000,
+      max_tokens: request.maxTokens,
+      thinking: { type: 'adaptive' },
+      ...(request.system ? { system: request.system } : {}),
       output_config: {
         effort: this.cfg.effort ?? 'low',
-        format: { type: 'json_schema', schema: strictSchema(documentsSchema(type)) },
+        format: { type: 'json_schema', schema: request.schema },
       },
-      messages: [
-        {
-          role: 'user',
-          content: [file, { type: 'text', text: instruction(type, workbook) }],
-        },
-      ],
+      messages: [{ role: 'user', content: request.content }],
     }
 
-    const res = await (this.cfg.fetch ?? fetch)('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': this.cfg.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
-    })
+    const res = await withRetries(
+      () =>
+        (this.cfg.fetch ?? fetch)('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': this.cfg.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+        }),
+      this.cfg.retryWaitMs,
+    )
     if (!res.ok) throw refusedBy('Claude', res.status, await res.text().catch(() => ''))
     const data = (await res.json()) as {
       stop_reason?: string
       content?: { type?: string; text?: string }[]
+      usage?: { input_tokens?: number; output_tokens?: number }
     }
     if (data.stop_reason === 'refusal')
       throw new ExtractionRefused('Claude declined to read this file')
+    if (data.stop_reason === 'max_tokens')
+      throw new CutShort('Claude reached its token limit, so the answer was cut short')
     const text = data.content?.find((c) => c.type === 'text' && c.text)?.text
     if (!text) throw new Error('Claude returned no content')
-    return asResults(type, answerOf('Claude', text), 'Claude')
+    return {
+      text,
+      inputTokens: data.usage?.input_tokens ?? 0,
+      outputTokens: data.usage?.output_tokens ?? 0,
+    }
   }
 }
 

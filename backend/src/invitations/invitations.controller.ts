@@ -28,6 +28,7 @@ export class InvitationsController {
 
   @Post()
   @Roles('manager')
+  @AttemptsPerMinute(10)
   @ApiCookieAuth()
   @ApiOperation({ summary: 'Invite a user (sends a tokenized email)' })
   create(@Body() dto: CreateInvitationDto) {
@@ -36,6 +37,7 @@ export class InvitationsController {
 
   @Post(':id/resend')
   @Roles('manager')
+  @AttemptsPerMinute(5)
   @HttpCode(200)
   @ApiCookieAuth()
   @ApiOperation({ summary: 'Resend an invitation (issues a new token and expiry)' })
@@ -71,6 +73,6 @@ export class InvitationsController {
     const user = await this.invitations.accept(token, dto)
     const { tokens } = await this.auth.login(user.email, dto.password)
     this.cookies.set(res, tokens.accessToken, tokens.refreshToken)
-    return this.auth.me(user.id)
+    return this.auth.signedIn(user)
   }
 }

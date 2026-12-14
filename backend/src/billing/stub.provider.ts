@@ -70,6 +70,7 @@ export class StubBillingProvider implements BillingProvider {
     ]
     const period =
       typeof parsed.currentPeriodEnd === 'string' ? new Date(parsed.currentPeriodEnd) : null
+    const ends = typeof parsed.endsAt === 'string' ? new Date(parsed.endsAt) : null
     const created = typeof parsed.created === 'string' ? new Date(parsed.created) : null
     return {
       id,
@@ -88,6 +89,7 @@ export class StubBillingProvider implements BillingProvider {
           ? parsed.status
           : null,
       currentPeriodEnd: period && !Number.isNaN(period.getTime()) ? period : null,
+      endsAt: ends && !Number.isNaN(ends.getTime()) ? ends : null,
       quantity: typeof parsed.quantity === 'number' ? parsed.quantity : null,
       occurredAt: created && !Number.isNaN(created.getTime()) ? created : new Date(),
     }

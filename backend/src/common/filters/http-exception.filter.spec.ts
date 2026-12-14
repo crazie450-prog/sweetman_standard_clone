@@ -226,4 +226,26 @@ describe('GlobalExceptionFilter answers every refusal in one envelope', () => {
       },
     })
   })
+
+  test('details a service names are passed on with the code and the message', () => {
+    const details = [{ field: 'menuItem', message: 'Steak Frites' }]
+    const r = respond(new BadRequestException({ code: 'X', message: 'm', details }))
+    expect(r.status).toBe(400)
+    expect(r.body).toEqual({ error: { code: 'X', message: 'm', details } })
+  })
+
+  test('details that are not field and message pairs are left out', () => {
+    const r = respond(
+      new BadRequestException({
+        code: 'X',
+        message: 'm',
+        details: ['bad', { field: 'a' }, { field: 'b', message: 'kept' }],
+      }),
+    )
+    expect(r.body).toEqual({
+      error: { code: 'X', message: 'm', details: [{ field: 'b', message: 'kept' }] },
+    })
+    const none = respond(new BadRequestException({ code: 'X', message: 'm', details: ['bad'] }))
+    expect(none.body).toEqual({ error: { code: 'X', message: 'm' } })
+  })
 })

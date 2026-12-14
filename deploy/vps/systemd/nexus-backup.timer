@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Nexus backup
+
+[Timer]
+# 02:30 UTC; a run missed while the server was off happens at next boot
+OnCalendar=*-*-* 02:30:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

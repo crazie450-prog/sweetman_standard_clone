@@ -4,6 +4,7 @@ import type {
   ProductionBatch,
   PurchaseDraft,
   PurchaseDraftSummary,
+  PurchaseOrderStatus,
   PurchaseRecommendations,
   SaleRow,
   SalesDailyRow,
@@ -72,7 +73,7 @@ export const purchasingService = {
     )
   },
   drafts: (
-    params: PageParams & { status?: 'draft' | 'approved' } = {}
+    params: PageParams & { status?: PurchaseOrderStatus } = {}
   ): Promise<Page<PurchaseDraftSummary>> =>
     api.get<Page<PurchaseDraftSummary>>(`/api/purchasing/drafts${searchOf(params)}`),
   draft: (id: string): Promise<PurchaseDraft> =>
@@ -89,5 +90,24 @@ export const purchasingService = {
   ): Promise<PurchaseDraft> => api.patch<PurchaseDraft>(`/api/purchasing/drafts/${id}`, payload),
   approveDraft: (id: string): Promise<PurchaseDraft> =>
     api.post<PurchaseDraft>(`/api/purchasing/drafts/${id}/approve`),
+  deliverOrder: (id: string): Promise<PurchaseDraft> =>
+    api.post<PurchaseDraft>(`/api/purchasing/drafts/${id}/deliver`),
+  cancelOrder: (id: string): Promise<PurchaseDraft> =>
+    api.post<PurchaseDraft>(`/api/purchasing/drafts/${id}/cancel`),
+  orderWorkbook: (id: string): Promise<Blob> => api.file(`/api/purchasing/drafts/${id}/workbook`),
+  orderMessage: (id: string): Promise<{ text: string }> =>
+    api.get<{ text: string }>(`/api/purchasing/drafts/${id}/message`),
+  recalculateForecast: (): Promise<{ calculatedAt: string }> =>
+    api.post<{ calculatedAt: string }>('/api/purchasing/forecast'),
+  approveItems: (payload: {
+    days?: number
+    horizon?: number
+    lines: { ingredientId: string; quantity: number }[]
+  }): Promise<PurchaseDraft[]> =>
+    api.post<PurchaseDraft[]>('/api/purchasing/recommendations/approve', payload),
+  rejectItems: (ingredientIds: string[]): Promise<unknown> =>
+    api.post('/api/purchasing/recommendations/reject', { ingredientIds }),
+  restoreItems: (ingredientIds: string[]): Promise<unknown> =>
+    api.post('/api/purchasing/recommendations/restore', { ingredientIds }),
   deleteDraft: (id: string): Promise<unknown> => api.delete(`/api/purchasing/drafts/${id}`),
 }

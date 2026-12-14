@@ -84,6 +84,17 @@ export function RowActions({ className, ...rest }: HTMLAttributes<HTMLDivElement
   )
 }
 
+/** A row shown while a table's first page loads, so an empty table is never shown as "nothing recorded" too early. */
+export function TableLoading({ colSpan }: { colSpan: number }) {
+  return (
+    <tr>
+      <td colSpan={colSpan} className="px-4 py-14 text-center text-sm text-text-muted">
+        Loading…
+      </td>
+    </tr>
+  )
+}
+
 export function TableEmpty({ colSpan, children }: { colSpan: number; children: React.ReactNode }) {
   return (
     <tr>

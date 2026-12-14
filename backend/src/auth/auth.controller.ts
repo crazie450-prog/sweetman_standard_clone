@@ -47,7 +47,7 @@ export class AuthController {
   ) {
     const { user, tokens } = await this.auth.register(dto, req.get('user-agent'))
     this.cookies.set(res, tokens.accessToken, tokens.refreshToken)
-    return this.auth.me(user.id)
+    return this.auth.signedIn(user)
   }
 
   @Public()
@@ -62,7 +62,7 @@ export class AuthController {
   ) {
     const { user, tokens } = await this.auth.login(dto.email, dto.password, req.get('user-agent'))
     this.cookies.set(res, tokens.accessToken, tokens.refreshToken)
-    return this.auth.me(user.id)
+    return this.auth.signedIn(user)
   }
 
   @Public()

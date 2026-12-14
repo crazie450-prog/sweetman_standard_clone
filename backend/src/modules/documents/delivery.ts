@@ -40,6 +40,10 @@ export class Delivery {
     return this.movements.length
   }
 
+  get arrivals() {
+    return this.movements
+  }
+
   get baseMoved() {
     return this.movesBase && this.prices.length > 0
   }

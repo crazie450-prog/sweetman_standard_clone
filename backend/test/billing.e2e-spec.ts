@@ -29,6 +29,9 @@ describe('Billing (e2e, stub provider)', () => {
     planId: string | null
     currentPeriodEnd: Date | null
     billingSeats: number | null
+    pastDueSince: Date | null
+    subscriptionEndsAt: Date | null
+    endedSubscriptionId: string | null
   }
   let secret: string
   const createdCategories: string[] = []
@@ -51,7 +54,7 @@ describe('Billing (e2e, stub provider)', () => {
   }
 
   const status = async () =>
-    (await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
+    (await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
       .subscriptionStatus
 
   const tryWrite = (cookie: string, name: string) =>
@@ -71,7 +74,7 @@ describe('Billing (e2e, stub provider)', () => {
     http = app.getHttpServer()
     prisma = app.get(PrismaService)
 
-    const org = await prisma.client.organization.findUniqueOrThrow({
+    const org = await prisma.system.organization.findUniqueOrThrow({
       where: { slug: 'golden-fork' },
     })
     goldenForkId = org.id
@@ -83,9 +86,12 @@ describe('Billing (e2e, stub provider)', () => {
       planId: org.planId,
       currentPeriodEnd: org.currentPeriodEnd,
       billingSeats: org.billingSeats,
+      pastDueSince: org.pastDueSince,
+      subscriptionEndsAt: org.subscriptionEndsAt,
+      endedSubscriptionId: org.endedSubscriptionId,
     }
     downtown = (
-      await prisma.client.location.findFirstOrThrow({
+      await prisma.system.location.findFirstOrThrow({
         where: { organizationId: org.id, name: { contains: 'Downtown' } },
       })
     ).id
@@ -95,9 +101,9 @@ describe('Billing (e2e, stub provider)', () => {
   })
 
   afterAll(async () => {
-    await prisma.client.billingEvent.deleteMany({ where: { organizationId: goldenForkId } })
-    await prisma.client.organization.update({ where: { id: goldenForkId }, data: snapshot })
-    await prisma.client.category.deleteMany({ where: { id: { in: createdCategories } } })
+    await prisma.system.billingEvent.deleteMany({ where: { organizationId: goldenForkId } })
+    await prisma.system.organization.update({ where: { id: goldenForkId }, data: snapshot })
+    await prisma.system.category.deleteMany({ where: { id: { in: createdCategories } } })
     await app.close()
   })
 
@@ -177,7 +183,7 @@ describe('Billing (e2e, stub provider)', () => {
       'starter',
     )
     expect(
-      await prisma.client.billingEvent.count({ where: { organizationId: goldenForkId } }),
+      await prisma.system.billingEvent.count({ where: { organizationId: goldenForkId } }),
     ).toBe(1)
   })
 
@@ -224,7 +230,7 @@ describe('Billing (e2e, stub provider)', () => {
   })
 
   test('past the grace period changes are refused with 402 while reading and billing stay open', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { currentPeriodEnd: new Date(Date.now() - 30 * 86400000) },
     })
@@ -262,8 +268,8 @@ describe('Billing (e2e, stub provider)', () => {
     }
     expect((await webhook(event).expect(200)).body).toEqual({ applied: true })
     expect((await webhook(event).expect(200)).body).toEqual({ applied: false })
-    expect(await prisma.client.billingEvent.count({ where: { id: 'evt_twice' } })).toBe(1)
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    expect(await prisma.system.billingEvent.count({ where: { id: 'evt_twice' } })).toBe(1)
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.planId).toBe('enterprise')
     expect(org.billingSeats).toBe(2)
   })
@@ -299,11 +305,11 @@ describe('Billing (e2e, stub provider)', () => {
     }).expect(200)
     expect(res.body).toEqual({ applied: false })
     expect(await status()).toBe(before)
-    expect(await prisma.client.billingEvent.count({ where: { id: 'evt_stranger' } })).toBe(0)
+    expect(await prisma.system.billingEvent.count({ where: { id: 'evt_stranger' } })).toBe(0)
   })
 
   test('an expired trial is closed the same way, and reactivation reopens it', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: {
         subscriptionStatus: 'trial',
@@ -326,7 +332,7 @@ describe('Billing (e2e, stub provider)', () => {
   })
 
   test('an event about a subscription other than the one on file changes nothing', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: {
         subscriptionStatus: 'active',
@@ -342,7 +348,7 @@ describe('Billing (e2e, stub provider)', () => {
     }).expect(200)
     expect(res.body).toEqual({ applied: false })
     expect(await status()).toBe('active')
-    expect(await prisma.client.billingEvent.count({ where: { id: 'evt_replaced_deleted' } })).toBe(
+    expect(await prisma.system.billingEvent.count({ where: { id: 'evt_replaced_deleted' } })).toBe(
       1,
     )
   })
@@ -365,21 +371,21 @@ describe('Billing (e2e, stub provider)', () => {
     }).expect(200)
     expect(late.body).toEqual({ applied: false })
     expect(await status()).toBe('active')
-    expect(await prisma.client.billingEvent.count({ where: { id: 'evt_failed_earlier' } })).toBe(1)
+    expect(await prisma.system.billingEvent.count({ where: { id: 'evt_failed_earlier' } })).toBe(1)
   })
 
   test('two events arriving together: the older one, written last, still changes nothing', async () => {
     const now = Date.now() + 7200000
-    const before = await prisma.client.organization.findUniqueOrThrow({
+    const before = await prisma.system.organization.findUniqueOrThrow({
       where: { id: goldenForkId },
     })
-    await prisma.client.$executeRawUnsafe(`
+    await prisma.system.$executeRawUnsafe(`
       CREATE OR REPLACE FUNCTION e2e_slow_event() RETURNS trigger AS $$
       BEGIN
         IF NEW."id" = 'evt_failed_slow' THEN PERFORM pg_sleep(1); END IF;
         RETURN NEW;
       END $$ LANGUAGE plpgsql`)
-    await prisma.client.$executeRawUnsafe(
+    await prisma.system.$executeRawUnsafe(
       `CREATE TRIGGER e2e_slow_event BEFORE INSERT ON "BillingEvent" FOR EACH ROW EXECUTE FUNCTION e2e_slow_event()`,
     )
     try {
@@ -399,14 +405,14 @@ describe('Billing (e2e, stub provider)', () => {
       ])
       expect(await status()).toBe('active')
     } finally {
-      await prisma.client.$executeRawUnsafe(
+      await prisma.system.$executeRawUnsafe(
         'DROP TRIGGER IF EXISTS e2e_slow_event ON "BillingEvent"',
       )
-      await prisma.client.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_slow_event()')
-      await prisma.client.billingEvent.deleteMany({
+      await prisma.system.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_slow_event()')
+      await prisma.system.billingEvent.deleteMany({
         where: { id: { in: ['evt_failed_slow', 'evt_paid_fast'] } },
       })
-      await prisma.client.organization.update({
+      await prisma.system.organization.update({
         where: { id: goldenForkId },
         data: {
           subscriptionStatus: before.subscriptionStatus,
@@ -443,7 +449,7 @@ describe('Billing (e2e, stub provider)', () => {
       created: new Date(now - 1000).toISOString(),
     }).expect(200)
     expect(bought.body).toEqual({ applied: true })
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.planId).toBe('professional')
     expect(org.stripeSubscriptionId).toBe('stub_sub_bought')
     expect(org.subscriptionStatus).toBe('active')
@@ -464,13 +470,13 @@ describe('Billing (e2e, stub provider)', () => {
       subscriptionId: 'stub_sub_bought',
       status: 'canceled',
     }).expect(200)
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.subscriptionStatus).toBe('canceled')
     expect(org.stripeSubscriptionId).toBeNull()
   })
 
   test('a failed payment with no paid period on record starts the grace period from the failure', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { subscriptionStatus: 'active', currentPeriodEnd: null },
     })
@@ -480,7 +486,7 @@ describe('Billing (e2e, stub provider)', () => {
       customerId: `stub_cus_${goldenForkId}`,
     }).expect(200)
 
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.subscriptionStatus).toBe('past_due')
     expect(Math.abs((org.currentPeriodEnd?.getTime() ?? 0) - Date.now())).toBeLessThan(60000)
     const sub = await request(http)
@@ -489,8 +495,78 @@ describe('Billing (e2e, stub provider)', () => {
       .expect(200)
     expect(sub.body).toMatchObject({ restricted: false, warning: true })
   })
+  test('a late payment of a subscription that has ended does not reopen the account, a new one does', async () => {
+    const customerId = `stub_cus_${goldenForkId}`
+    const event = (id: string, rest: object) =>
+      webhook({ id: `evt_late_${id}`, customerId, ...rest }).expect(200)
+    await setBilling({
+      subscriptionStatus: 'active',
+      planId: 'starter',
+      stripeSubscriptionId: 'stub_sub_old',
+      stripeCustomerId: customerId,
+      endedSubscriptionId: null,
+    })
+    await event('ended', { type: 'subscription.deleted', subscriptionId: 'stub_sub_old' })
+    const late = await event('paid', { type: 'payment.paid', subscriptionId: 'stub_sub_old' })
+    expect(late.body).toEqual({ applied: false })
+    expect(await status()).toBe('canceled')
+
+    // Stripe may deliver the first payment of the next subscription before its checkout
+    await event('new', { type: 'payment.paid', subscriptionId: 'stub_sub_new' })
+    expect(await status()).toBe('active')
+  })
+
+  test('a subscription canceled for a later day works until then and says so', async () => {
+    const endsAt = new Date(Date.now() + 10 * 86400000).toISOString()
+    await setBilling({
+      subscriptionStatus: 'active',
+      planId: 'starter',
+      stripeSubscriptionId: 'stub_sub_bought',
+      stripeCustomerId: `stub_cus_${goldenForkId}`,
+    })
+    const updated = (id: string, rest: object) =>
+      webhook({
+        id,
+        type: 'subscription.updated',
+        customerId: `stub_cus_${goldenForkId}`,
+        subscriptionId: 'stub_sub_bought',
+        status: 'active',
+        ...rest,
+      }).expect(200)
+    const read = async () =>
+      (await request(http).get('/api/billing/subscription').set('Cookie', ownerCookie).expect(200))
+        .body as Record<string, unknown>
+    await updated('evt_ends_later', { endsAt })
+    expect(await read()).toMatchObject({ status: 'active', restricted: false, endsAt })
+    await updated('evt_renews_again', {})
+    expect(await read()).toMatchObject({ endsAt: null })
+  })
+
+  test('the grace period starts at the failure, though the period has already moved on', async () => {
+    await setBilling({
+      subscriptionStatus: 'active',
+      pastDueSince: null,
+      currentPeriodEnd: new Date(Date.now() + 30 * 86400000),
+      stripeSubscriptionId: 'stub_sub_bought',
+    })
+    const customerId = `stub_cus_${goldenForkId}`
+    await webhook({ id: 'evt_renewal_failed', type: 'payment.failed', customerId }).expect(200)
+    const failed = await prisma.system.organization.findUniqueOrThrow({
+      where: { id: goldenForkId },
+    })
+    expect(failed.pastDueSince).not.toBeNull()
+
+    await setBilling({ pastDueSince: new Date(Date.now() - 8 * 86400000) })
+    await webhook({ id: 'evt_retry_failed', type: 'payment.failed', customerId }).expect(200)
+    await tryWrite(ownerCookie, `Billing probe ${Date.now()}`).expect(402)
+
+    await webhook({ id: 'evt_retry_paid', type: 'payment.paid', customerId }).expect(200)
+    const paid = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    expect(paid.pastDueSince).toBeNull()
+    expect(paid.subscriptionStatus).toBe('active')
+  })
   const setBilling = (data: Record<string, unknown>) =>
-    prisma.client.organization.update({ where: { id: goldenForkId }, data })
+    prisma.system.organization.update({ where: { id: goldenForkId }, data })
 
   test('a checkout names a paid plan: the trial is not for sale, and neither is anything else', async () => {
     for (const body of [{ planId: 'free' }, { planId: 'gold' }, {}]) {
@@ -578,7 +654,7 @@ describe('Billing (e2e, stub provider)', () => {
       quantity: 4,
       currentPeriodEnd: periodEnd.toISOString(),
     }).expect(200)
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.planId).toBe('starter')
     expect(org.billingSeats).toBe(4)
     expect(org.currentPeriodEnd?.toISOString()).toBe(periodEnd.toISOString())
@@ -598,7 +674,7 @@ describe('Billing (e2e, stub provider)', () => {
       customerId: `stub_cus_${goldenForkId}`,
       currentPeriodEnd: periodEnd.toISOString(),
     }).expect(200)
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.subscriptionStatus).toBe('active')
     expect(org.currentPeriodEnd?.toISOString()).toBe(periodEnd.toISOString())
     const written = await tryWrite(ownerCookie, `Billing probe ${Date.now()}`).expect(201)
@@ -612,43 +688,43 @@ describe('Billing (e2e, stub provider)', () => {
     const extension = sql.slice(sql.indexOf('UPDATE "Organization"'))
     expect(extension).toMatch(/interval '14 days'/)
 
-    const bella = await prisma.client.organization.findUniqueOrThrow({
+    const bella = await prisma.system.organization.findUniqueOrThrow({
       where: { slug: 'bella-cucina' },
     })
     const ended = new Date(Date.now() - 40 * 86400000)
     const running = new Date(Date.now() + 5 * 86400000)
     try {
-      await prisma.client.organization.update({
+      await prisma.system.organization.update({
         where: { id: bella.id },
         data: { subscriptionStatus: 'trial', trialEndsAt: ended },
       })
       await setBilling({ subscriptionStatus: 'active', trialEndsAt: ended })
 
       const started = Date.now()
-      await prisma.client.$executeRawUnsafe(extension)
+      await prisma.system.$executeRawUnsafe(extension)
 
-      const extended = await prisma.client.organization.findUniqueOrThrow({
+      const extended = await prisma.system.organization.findUniqueOrThrow({
         where: { id: bella.id },
       })
       const days = ((extended.trialEndsAt as Date).getTime() - started) / 86400000
       expect(days).toBeGreaterThan(13.9)
       expect(days).toBeLessThan(14.1)
-      const paying = await prisma.client.organization.findUniqueOrThrow({
+      const paying = await prisma.system.organization.findUniqueOrThrow({
         where: { id: goldenForkId },
       })
       expect(paying.trialEndsAt?.toISOString()).toBe(ended.toISOString())
 
-      await prisma.client.organization.update({
+      await prisma.system.organization.update({
         where: { id: bella.id },
         data: { trialEndsAt: running },
       })
-      await prisma.client.$executeRawUnsafe(extension)
-      const untouched = await prisma.client.organization.findUniqueOrThrow({
+      await prisma.system.$executeRawUnsafe(extension)
+      const untouched = await prisma.system.organization.findUniqueOrThrow({
         where: { id: bella.id },
       })
       expect(untouched.trialEndsAt?.toISOString()).toBe(running.toISOString())
     } finally {
-      await prisma.client.organization.update({
+      await prisma.system.organization.update({
         where: { id: bella.id },
         data: { subscriptionStatus: bella.subscriptionStatus, trialEndsAt: bella.trialEndsAt },
       })

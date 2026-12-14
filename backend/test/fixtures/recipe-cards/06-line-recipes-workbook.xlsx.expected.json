@@ -1,0 +1,44 @@
+{
+  "recipes": [
+    {
+      "name": "Lemon Herb Chicken",
+      "items": [
+        {
+          "rawName": "Chicken thigh, boneless",
+          "quantity": 8,
+          "unit": "oz"
+        },
+        {
+          "rawName": "Lemon herb butter",
+          "quantity": 1,
+          "unit": "oz"
+        },
+        {
+          "rawName": "Fingerling potatoes",
+          "quantity": 5,
+          "unit": "oz"
+        }
+      ]
+    },
+    {
+      "name": "Shallot Tart",
+      "items": [
+        {
+          "rawName": "Puff pastry sheet",
+          "quantity": 1,
+          "unit": "ea"
+        },
+        {
+          "rawName": "Shallots, sliced",
+          "quantity": 4,
+          "unit": "oz"
+        },
+        {
+          "rawName": "Goat cheese",
+          "quantity": 2,
+          "unit": "oz"
+        }
+      ]
+    }
+  ]
+}

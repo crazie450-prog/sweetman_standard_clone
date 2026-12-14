@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { recipesService, type RecipeDetail } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
+import { ApiError, errorOf } from '@/lib/api/client'
 import { CategoryField } from '@/components/catalogue/CategoryField'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 
@@ -15,6 +16,7 @@ import {
   Card,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   KpiCard,
   Modal,
   PageHeader,
@@ -30,12 +32,17 @@ import {
   THead,
   TR,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { currencySymbol, formatMoney, formatPercent } from '@/lib/utils/format'
 import { wholeCount } from '@/lib/utils/money'
 import { ingredientChoices, keepingCurrent } from '@/lib/utils/options'
-import { NewIngredientDialog } from '@/components/catalogue/NewIngredientDialog'
+import { LineIngredientDialog } from '@/components/catalogue/LineIngredientDialog'
 import { RecipeConversions } from '@/components/catalogue/RecipeConversions'
+import { UnitBridge, useUnitBridge } from '@/components/catalogue/UnitBridge'
+import { startFromLine, type IngredientStart } from '@/components/catalogue/startFromLine'
+import { useUnits } from '@/lib/api/useUnits'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 
@@ -101,6 +108,8 @@ export default function RecipeDetailView({ id }: { id: string }) {
     data: r,
     isLoading,
     isError,
+    error,
+    refetch,
   } = useQuery({
     ...queries.recipeDetail(id),
     retry: false,
@@ -110,6 +119,14 @@ export default function RecipeDetailView({ id }: { id: string }) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-text-muted">
         <Spinner size="sm" /> Loading recipe…
+      </div>
+    )
+  }
+
+  if (isError && !(error instanceof ApiError && error.status === 404)) {
+    return (
+      <div className="py-16">
+        <QueryError title="The recipe could not be loaded." error={error} onRetry={refetch} />
       </div>
     )
   }
@@ -144,6 +161,7 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
   const can = (minRole: Parameters<typeof role>[0]) => role(minRole) && changesHere(r.locationId)
 
   const { data: ingredients = [] } = useQuery(queries.ingredients())
+  const bridge = useUnitBridge([r.id])
 
   const optionsFor = (ingredientId: string) => {
     const offered = ingredientChoices(ingredients)
@@ -189,12 +207,30 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
     name: string
   } | null>(null)
 
-  const [creatingIngredient, setCreatingIngredient] = useState(false)
+  const [newIngredient, setNewIngredient] = useState<IngredientStart | null>(null)
+  const [searched, setSearched] = useState({ line: -1, text: '' })
+  const units = useUnits()
   const [componentOpen, setComponentOpen] = useState(false)
   const [componentId, setComponentId] = useState('')
   const [componentQty, setComponentQty] = useState('')
   const [componentUnit, setComponentUnit] = useState('portion')
   const [changing, setChanging] = useState<{ componentId: string; name: string } | null>(null)
+  const unsavedEdit = useUnsaved(editOpen, {
+    name,
+    description,
+    categoryId,
+    locationId,
+    portions,
+    targetPct,
+    yieldAmount,
+    yieldUnit,
+    lines,
+  })
+  const unsavedComponent = useUnsaved(componentOpen || changing !== null, {
+    componentId,
+    componentQty,
+    componentUnit,
+  })
 
   const ingredientsCost = r.ingredients.reduce((s, i) => s + i.cost, 0)
   const componentsCost = r.components.reduce((s, c) => s + c.cost, 0)
@@ -225,7 +261,9 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
       setEditOpen(false)
       toast('success', 'Recipe saved')
     },
-    onError: (e) => toast('danger', serverMessage(e)),
+    onError: (e, payload) => {
+      if (!bridge.caught(e, payload.ingredients ?? [])) toast('danger', serverMessage(e))
+    },
   })
 
   function saveEdit() {
@@ -272,7 +310,11 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
       toast('success', `${r.name} deleted`)
       router.push('/recipes')
     },
-    onError: (e) => toast('danger', serverMessage(e)),
+    onError: (e) =>
+      toast(
+        'danger',
+        (e instanceof ApiError ? errorOf(e.body)?.message : undefined) || serverMessage(e)
+      ),
   })
 
   const componentAdd = useMutation({
@@ -590,6 +632,7 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
       <Modal
         open={editOpen}
         onClose={() => setEditOpen(false)}
+        dirty={unsavedEdit}
         title="Edit Recipe"
         size="xl"
         footer={
@@ -599,9 +642,7 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
                 {lineError}
               </p>
             )}
-            <Button variant="secondary" onClick={() => setEditOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setEditOpen(false)} />
             <Button onClick={saveEdit} disabled={edit.isPending}>
               Save Recipe
             </Button>
@@ -687,8 +728,10 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
                     value={line.ingredientId}
                     onChange={(e) => {
                       const ing = ingredients.find((i) => i.id === e.target.value)
-                      setLine(idx, { ingredientId: e.target.value, unit: ing?.unit ?? line.unit })
+                      const unit = line.ingredientId ? ing?.unit : line.unit || ing?.unit
+                      setLine(idx, { ingredientId: e.target.value, unit: unit ?? line.unit })
                     }}
+                    onSearch={(text) => setSearched({ line: idx, text })}
                     options={optionsFor(line.ingredientId)}
                     searchable
                   />
@@ -707,6 +750,7 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
                     pricedIn={ingredients.find((i) => i.id === line.ingredientId)?.unit}
                     ingredientId={line.ingredientId || undefined}
                     recipeIds={[r.id]}
+                    offerUnreached
                     value={line.unit}
                     onChange={(e) => setLine(idx, { unit: e.target.value })}
                   />
@@ -739,7 +783,11 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
               >
                 + Add ingredient
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setCreatingIngredient(true)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setNewIngredient(startFromLine(lines, searched, units))}
+              >
                 + New ingredient
               </Button>
             </div>
@@ -747,27 +795,37 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
         </div>
       </Modal>
 
-      <NewIngredientDialog
-        open={creatingIngredient}
-        onClose={() => setCreatingIngredient(false)}
-        onCreated={(created) =>
-          setLines((ls) => {
-            const line = { ingredientId: created.id, qty: '', unit: created.unit, prepNote: '' }
-            const empty = ls.findIndex((l) => !l.ingredientId)
-            return empty === -1 ? [...ls, line] : ls.map((l, i) => (i === empty ? line : l))
-          })
-        }
+      <LineIngredientDialog
+        start={newIngredient}
+        onClose={() => setNewIngredient(null)}
+        setLines={setLines}
+        toLine={(created): Line => ({
+          ingredientId: created.id,
+          qty: '',
+          unit: created.unit,
+          prepNote: '',
+        })}
+      />
+
+      <UnitBridge
+        key={bridge.stuck ? `${bridge.stuck.ingredientId}:${bridge.stuck.unit}` : 'none'}
+        stuck={bridge.stuck}
+        recipeId={r.id}
+        onClose={bridge.close}
+        onBridged={() => {
+          bridge.close()
+          saveEdit()
+        }}
       />
 
       <Modal
         open={componentOpen}
         onClose={() => setComponentOpen(false)}
+        dirty={unsavedComponent}
         title="Add sub-recipe"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setComponentOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setComponentOpen(false)} />
             <Button onClick={addComponent} disabled={componentAdd.isPending}>
               Add
             </Button>
@@ -779,6 +837,7 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
             label="Sub-recipe"
             className="sm:col-span-3"
             placeholder="Select…"
+            searchable
             help="A recipe cannot contain itself, directly or through a chain, so the recipes this one is already part of are not offered, nor the ones already in it. Only recipes for all locations or for this recipe's location are."
             value={componentId}
             onChange={(e) => {
@@ -816,12 +875,11 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
       <Modal
         open={changing !== null}
         onClose={() => setChanging(null)}
+        dirty={unsavedComponent}
         title={`How much ${changing?.name ?? ''} goes into ${r.name}`}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setChanging(null)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setChanging(null)} />
             <Button onClick={changeComponent} disabled={componentChange.isPending}>
               Save
             </Button>
@@ -866,8 +924,9 @@ function RecipeDetailLoaded({ recipe: r }: { recipe: RecipeDetail }) {
         title={`Delete ${r.name}?`}
         busy={removal.isPending}
       >
-        Its ingredient list, its steps and its links to sub-recipes go with it. Recipes and menu
-        items built on this recipe will refuse the deletion instead. This cannot be undone.
+        Its ingredient list, its steps and its links to sub-recipes go with it. A recipe used in
+        another recipe, on a menu item, or with production recorded refuses the deletion instead.
+        This cannot be undone.
       </ConfirmDialog>
     </>
   )

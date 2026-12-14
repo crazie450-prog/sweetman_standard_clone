@@ -11,9 +11,15 @@ jest.setTimeout(180000)
 
 const CHECKED_IN_PLACE: Record<string, string> = {
   'POST /api/documents/:id/confirm body payload': 'read by the payload schema',
-  'POST /api/documents/:id/confirm body createMissing': 'refused unless a boolean',
+  'POST /api/documents/:id/confirm body createMissing': 'refused, naming createNames',
+  'POST /api/documents/:id/confirm body createNames': 'read as a list of NewIngredientDto',
+  'POST /api/documents/:id/confirm body acceptedMatches': 'read as a list of AcceptedMatchDto',
+  'POST /api/documents/:id/check body acceptedMatches': 'read as a list of AcceptedMatchDto',
+  'POST /api/documents/:id/confirm body acceptedPriceJumps':
+    'refused unless a list of line indexes',
   'POST /api/documents/:id/check body payload': 'read by the payload schema',
-  'POST /api/documents/:id/check body createMissing': 'refused unless a boolean',
+  'POST /api/documents/:id/check body createMissing': 'refused, naming createNames',
+  'POST /api/documents/:id/check body createNames': 'read as a list of NewIngredientDto',
   'PATCH /api/admin/queue/:id/extraction body payload': 'read by the payload schema',
   'POST /api/documents body type': 'refused unless a document type',
   'GET /api/analytics/food-cost-variance query from': 'read as a reporting period',
@@ -73,11 +79,11 @@ describe('Every input is checked before it reaches a service (e2e)', () => {
     owner = await signIn('owner@goldenfork.com')
     platform = await signIn('platform@nexus.app')
     const prisma = app.get(PrismaService)
-    const golden = await prisma.client.organization.findFirstOrThrow({
+    const golden = await prisma.system.organization.findFirstOrThrow({
       where: { slug: 'golden-fork' },
     })
     location = (
-      await prisma.client.location.findFirstOrThrow({ where: { organizationId: golden.id } })
+      await prisma.system.location.findFirstOrThrow({ where: { organizationId: golden.id } })
     ).id
   })
 

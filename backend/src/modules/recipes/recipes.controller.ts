@@ -49,7 +49,10 @@ export class RecipesController {
 
   @Delete(':id')
   @Roles('manager')
-  @ApiOperation({ summary: 'Delete a recipe; refused while it is a component or sits on a menu' })
+  @ApiOperation({
+    summary:
+      'Delete a recipe; refused, naming what holds it, while it is a sub-recipe, on a menu item, or has production recorded',
+  })
   remove(@Param('id') id: string) {
     return this.recipes.remove(id)
   }

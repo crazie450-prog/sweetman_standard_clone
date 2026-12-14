@@ -30,6 +30,7 @@
       ],
       "secrets": [
         { "name": "DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:nexus/${ENVIRONMENT}/api:DATABASE_URL::" },
+        { "name": "DATABASE_SYSTEM_URL", "valueFrom": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:nexus/${ENVIRONMENT}/api:DATABASE_SYSTEM_URL::" },
         { "name": "REDIS_URL", "valueFrom": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:nexus/${ENVIRONMENT}/api:REDIS_URL::" },
         { "name": "JWT_ACCESS_SECRET", "valueFrom": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:nexus/${ENVIRONMENT}/api:JWT_ACCESS_SECRET::" },
         { "name": "JWT_REFRESH_SECRET", "valueFrom": "arn:aws:secretsmanager:${AWS_REGION}:${ACCOUNT_ID}:secret:nexus/${ENVIRONMENT}/api:JWT_REFRESH_SECRET::" },

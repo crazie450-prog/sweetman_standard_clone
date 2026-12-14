@@ -1,0 +1,41 @@
+{
+  "recipes": [
+    {
+      "name": "CHOCOLATE CHIP COOKIES",
+      "yieldQty": 36,
+      "yieldUnit": "cookies",
+      "items": [
+        {
+          "rawName": "all-purpose flour",
+          "quantity": 2.25,
+          "unit": "cup"
+        },
+        {
+          "rawName": "baking soda",
+          "quantity": 1,
+          "unit": "tsp"
+        },
+        {
+          "rawName": "butter, softened",
+          "quantity": 1,
+          "unit": "cup"
+        },
+        {
+          "rawName": "granulated sugar",
+          "quantity": 0.75,
+          "unit": "cup"
+        },
+        {
+          "rawName": "large eggs",
+          "quantity": 2,
+          "unit": ""
+        },
+        {
+          "rawName": "chocolate chips",
+          "quantity": 2,
+          "unit": "cup"
+        }
+      ]
+    }
+  ]
+}

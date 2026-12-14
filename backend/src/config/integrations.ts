@@ -6,7 +6,7 @@ export type Source = Record<string, unknown> | AppConfig | ConfigService
 /* ===== Which provider each service runs on ===== */
 
 export type AppEnv = 'development' | 'staging' | 'production'
-export type ExtractorChoice = 'stub' | 'gemini' | 'claude' | 'pair'
+export type ExtractorChoice = 'stub' | 'gemini' | 'claude'
 export type StorageChoice = 'local' | 's3'
 export type MailChoice = 'none' | 'resend'
 export type BillingChoice = 'stub' | 'stripe'
@@ -27,7 +27,6 @@ export function extractorChoice(env: Source): ExtractorChoice {
   const stated = setting(env, 'DOCUMENT_EXTRACTOR')
   if (stated === 'ai' || stated === 'gemini') return 'gemini'
   if (stated === 'claude') return 'claude'
-  if (stated === 'pair') return 'pair'
   return 'stub'
 }
 
@@ -75,9 +74,7 @@ export function integrations(env: Source): Integration[] {
       note:
         extractor === 'stub'
           ? 'Spreadsheets are read; PDFs and images get a sample reading, Word files fail'
-          : extractor === 'pair'
-            ? 'Documents are read by Gemini in two steps: a draft, then a check by a second model'
-            : `Documents are read by ${extractor === 'claude' ? 'Claude' : 'Gemini'}`,
+          : `Documents are read by ${extractor === 'claude' ? 'Claude' : 'Gemini'}`,
     },
     {
       service: 'storage',

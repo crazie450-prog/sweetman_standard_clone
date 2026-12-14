@@ -6,6 +6,10 @@ repository and configured entirely through environment variables ([`ENVIRONMENT.
 Nothing in the images depends on the hosting platform: the same two images run under
 Docker Compose on one machine, under Coolify, or under a container service such as ECS.
 
+**Production today** runs without containers on the client's VPS, under Nginx and PM2, deployed from
+`main` by [`deploy/production/deploy.sh`](deploy/production/deploy.sh); see
+[`deploy/production/README.md`](deploy/production/README.md).
+
 ## The two images
 
 **API — [`backend/Dockerfile`](backend/Dockerfile).** A multi-stage build: dependencies,
@@ -57,8 +61,9 @@ endpoint the old API does not have answers 404 until the API is current.
 Migrations are forward-only and run automatically on start. Rolling back means deploying the
 previous image, which is safe **only when no migration was applied in between**. Some
 migrations change the shape of existing data rather than add to it — `20260820140000`, for
-example, renames a table so that recorded prices survive — and an older image would not know
-the new shape. Before rolling back, list the migrations between the two images
+example, renames a table so that recorded prices survive, and `20261209120000` replaces each
+invitation token with its hash, so an older image would no longer recognise a pending invitation
+link — and an older image would not know the new shape. Before rolling back, list the migrations between the two images
 (`ls backend/prisma/migrations`) and, if there are any, roll forward with a fix instead.
 
 Never edit a migration that a database has already applied: Prisma records a checksum per
@@ -73,8 +78,10 @@ that matter, learned from the first deployment:
   Dockerfiles and pins a Node version below the one Prisma requires, so the build fails.
 - **Base directory** `/backend` for the API and `/frontend` for the web application; ports
   `8000` and `3000`.
-- `DATABASE_URL` has **one** path segment — `postgresql://user:password@host:5432/nexus`. A
-  URL with two segments points the driver at a database that does not exist.
+- `DATABASE_URL` and `DATABASE_SYSTEM_URL` have **one** path segment:
+  `postgresql://user:password@host:5432/nexus`. A URL with two segments points the driver at a
+  database that does not exist. The two differ in the role only; see *Row-level security on an
+  existing database*.
 - Both JWT secrets must be at least 32 characters, or the API refuses to start and says which
   variable is short (`ENVIRONMENT.md` shows how to generate them).
 - `NEXT_PUBLIC_API_URL` goes into the web application's **build** variables.
@@ -143,6 +150,51 @@ A database that ran on the stand-in billing provider keeps its `stub_…` custom
 subscription identifiers. With `BILLING_PROVIDER=stripe` they are ignored: such an organization
 has no Stripe customer until its first checkout creates one.
 
+### Row-level security on an existing database
+
+The API uses two connections. `DATABASE_URL` is the role `nexus_app`, which owns no table: every
+transaction it opens starts by naming the organization, and the database's own policies refuse
+every other organization's rows. `DATABASE_SYSTEM_URL` is the role that owns the tables and may
+bypass row-level security; it carries only work that has no tenant yet, and migrations. Migration
+`20261021180000` forces row-level security on every policied table, so after it even the owner
+sees nothing unless it may bypass the policies.
+
+A database deployed before this release is moved over once, in this order:
+
+1. Confirm that the role exists. Migration `20260727093000` created `nexus_app` with a
+   development password; give it a password of its own, from a shell inside the database
+   container or any client connected as the owner:
+
+   ```sql
+   SELECT rolname, rolbypassrls, rolsuper FROM pg_roles WHERE rolname IN ('nexus_app', current_user);
+   ALTER ROLE nexus_app PASSWORD '<a new password>';
+   ```
+
+   Keep the password out of the repository, documents and chat.
+2. Make sure the owning role may bypass row-level security: `rolsuper` or `rolbypassrls` is true
+   in the query above. If neither is, a superuser runs `ALTER ROLE <owner> BYPASSRLS;`.
+3. In the API's variables, set `DATABASE_SYSTEM_URL` to the connection string `DATABASE_URL`
+   holds today, then set `DATABASE_URL` to the same host and database with user `nexus_app` and
+   the new password.
+4. Deploy the API. The container applies the migration through `DATABASE_SYSTEM_URL` on start;
+   the API refuses to start while `DATABASE_SYSTEM_URL` is missing.
+5. Verify: sign in; open the ingredients and recipes of one organization and see only its own;
+   upload a document and see it reach *Requires review* (the worker reads through both
+   connections); as the platform administrator open *Platform Admin → Organizations* and see
+   every organization.
+
+A `DATABASE_URL` that still names the owner keeps the application working with row-level security
+inert for it, which is how it ran before this release; the step that makes the database refuse is
+step 3.
+
+### One Linux server (VPS)
+
+The images do not change for a single server either. [`deploy/vps/`](deploy/vps/README.md) holds a
+production Compose file (PostgreSQL, Redis, the API, the web application and Caddy for automatic
+HTTPS, with only Caddy reachable from outside), the server preparation script, a deploy script
+that backs up, migrates, switches and rolls back on a failed health check, daily backups with a
+restore check, and the runbook from root access to a live environment.
+
 ### AWS
 
 The images do not change for AWS. The layout is the API and web images on ECS Fargate behind an
@@ -180,7 +232,7 @@ echo "UPDATE \"User\" SET \"isPlatformAdmin\" = true WHERE email = '<email>';" \
   | npx prisma db execute --stdin
 ```
 
-The container carries `prisma.config.ts` and `DATABASE_URL`, so no other connection is needed.
+The container carries `prisma.config.ts` and `DATABASE_SYSTEM_URL`, so no other connection is needed.
 Choose a password of its own for that account and keep it out of documents and chat.
 
 ## Verify by behaviour

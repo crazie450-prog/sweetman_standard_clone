@@ -15,7 +15,7 @@ const ITEM_UNITS = {
 
 type ItemUnit = keyof typeof ITEM_UNITS
 
-export type Dimension = 'mass' | 'volume' | 'count' | ItemUnit
+export type Dimension = 'mass' | 'volume' | 'count' | ItemUnit | (string & {})
 
 interface BaseUnit {
   dimension: Dimension
@@ -77,7 +77,6 @@ const ALIASES: Record<string, string> = {
   tb: 'tbsp',
   tbs: 'tbsp',
   tbl: 'tbsp',
-  c: 'cup',
   'fl oz': 'floz',
   'fluid ounce': 'floz',
   pint: 'pt',
@@ -113,8 +112,26 @@ export function normalizeUnit(unit: string): string {
   return trimmed.replace(/(ch|sh|x|ss|z)es$/, '$1').replace(/([^s])s$/, '$1')
 }
 
-export function dimensionOf(unit: string): Dimension | null {
-  return UNITS[normalizeUnit(unit)]?.dimension ?? null
+const RECIPE_ALIASES: Record<string, string> = { c: 'cup' }
+
+export function recipeUnit(unit: string): string {
+  return RECIPE_ALIASES[unit.trim().toLowerCase().replace(/\.$/, '')] ?? unit
+}
+
+const NONE: ReadonlySet<string> = new Set()
+
+export function dimensionOf(unit: string, own: ReadonlySet<string> = NONE): Dimension | null {
+  const code = normalizeUnit(unit)
+  return UNITS[code]?.dimension ?? (own.has(code) ? code : null)
+}
+
+export function isMeasureName(unit: string): boolean {
+  const code = normalizeUnit(unit)
+  return code === 'weight' || Object.values(UNITS).some((u) => u.dimension === code)
+}
+
+export function isBuiltInUnit(unit: string): boolean {
+  return UNITS[normalizeUnit(unit)] !== undefined || isMeasureName(unit)
 }
 
 export interface UnitDescriptor {
@@ -122,15 +139,21 @@ export interface UnitDescriptor {
   label: string
   dimension: Dimension
   perBase: number
+  id?: string
 }
 
-export function unitCatalogue(): UnitDescriptor[] {
-  return Object.entries(UNITS).map(([value, u]) => ({
-    value,
-    label: u.label,
-    dimension: u.dimension,
-    perBase: u.perBase,
-  }))
+export function unitCatalogue(
+  own: { id: string; code: string; label: string }[] = [],
+): UnitDescriptor[] {
+  return [
+    ...Object.entries(UNITS).map(([value, u]) => ({
+      value,
+      label: u.label,
+      dimension: u.dimension,
+      perBase: u.perBase,
+    })),
+    ...own.map((u) => ({ value: u.code, label: u.label, dimension: u.code, perBase: 1, id: u.id })),
+  ]
 }
 
 export interface IngredientConversion {

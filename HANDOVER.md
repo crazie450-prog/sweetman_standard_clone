@@ -11,9 +11,10 @@ Data belongs to an **organization** (the tenant) and, below it, to a **restauran
 
 ```
 Organization ─┬─ Location ─┬─ stock per ingredient, per-location price and vendor,
-              │            │  sales, waste, production, documents, purchase drafts
+              │            │  sales, waste, production, documents, orders, forecast
               │            └─ users assigned to it
-              ├─ ingredients, vendors, vendor products, categories, unit conversions
+              ├─ ingredients, vendors, vendor products, categories, units of its own,
+              │  unit conversions
               ├─ recipes and menu items (organization-wide or bound to one location)
               ├─ menus (assigned to one or more locations)
               ├─ invoices, price history, invitations, sessions
@@ -32,9 +33,15 @@ Isolation between organizations is enforced three times, and each layer is teste
    Models that carry no organization of their own (invoice lines, recipe lines, sale items) are
    always reached through their parent. A unit test reads the schema and fails when a model is
    not classified.
-3. **Row-level security in PostgreSQL.** Every table has a policy; a connection that carries no
-   organization sees no rows. The application connects as the table owner, so this layer is for
-   connections *around* the application: analytics, scripts, a manual client.
+3. **Row-level security in PostgreSQL.** Every table has a policy, forced for the owner too; a
+   connection that carries no organization sees no rows. Tenant traffic connects as `nexus_app`,
+   which owns no table, and every transaction starts by naming the organization, so the database
+   refuses another organization's rows even if the first two layers fail. Code that loses its
+   tenant context reads nothing. Work with no tenant yet (sign-in, invitations and resets by token,
+   the billing webhook, the document worker's first read, the list of locations due a daily forecast,
+  platform administration) runs inside
+   `asSystem` or `withPlatformScope` on a second connection that may bypass the policies; a unit
+   test lists every file that calls `asSystem`.
 
 A record belonging to another organization answers **404**, never 403: the API does not
 confirm that someone else's record exists.
@@ -48,7 +55,7 @@ role and everything above it.
 |---|---|---|
 | `owner` | Restaurant Executive / Franchise Owner | Everything, including the subscription and deactivating the organization's members. |
 | `admin` | (not named) | Organization settings and locations; the team up to managers. |
-| `manager` | Restaurant Manager | Menus, mapping screens, unit conversions, vendor catalogues, renaming and deleting categories, purchase-draft approval, deleting what staff may create; the team of chefs and team members at the locations they work at. |
+| `manager` | Restaurant Manager | Menus, mapping screens, units of the organization and unit conversions, vendor catalogues, renaming and deleting categories, approving and rejecting purchase recommendations, approving, closing and cancelling orders, delivery days of vendors, deleting what staff may create; the team of chefs and team members at the locations they work at. |
 | `staff` | Executive Chef / Chef | Day-to-day writes: documents, waste, recipes, ingredients, purchase drafts; a new category where one is chosen. |
 | `viewer` | Team Member | Read-only. |
 
@@ -82,8 +89,8 @@ invitation) are also limited per address and answer 429 past the limit; `AUTH_RA
 | `tenancy/` | The middleware, the Prisma extension and the classification lists (`tenant.extension.ts`), the reference check every write with foreign ids goes through (`references.ts`). |
 | `common/` | Guards (JWT, roles, location, platform admin), the global exception filter that turns database failures into 400/404/409, DTO validation helpers with the column ceilings. |
 | `rules/` | The rules a write must keep wherever it comes from (an API call, a confirmed document, a change to what it depends on): an archived location takes nothing new, a name is claimed once where it is used, a nested recipe is measured in what it yields, stock is drawn through one function. `rules.spec.ts` lists every method that writes what a rule guards and fails when a new one does not call it. |
-| `modules/*` | One folder per domain module, each with its module, controller, service and `dto/`: ingredients, inventory, recipes, menu, menus, vendors, invoices, sales, waste, production, documents, purchasing, team, locations, organizations, units, categories, dashboard, admin. |
-| `costing/` | Recipe costing over the whole graph, unit conversion, food-cost variance, purchase recommendations. Pure functions with unit tests. |
+| `modules/*` | One folder per domain module, each with its module, controller, service and `dto/`: ingredients, inventory, recipes, menu (dishes and menus), vendors, invoices, sales, waste, production, documents, purchasing, team, locations, organizations, units, categories, dashboard, admin. |
+| `costing/` | Recipe costing over the whole graph, unit conversion, food-cost variance, demand forecast, delivery days, purchase recommendations. Pure functions with unit tests. |
 | `billing/` | The billing provider contract, the stand-in, the Stripe driver, the restriction rule and the guard. |
 | `storage/`, `mailer/`, `observability/` | Local-or-S3 storage, none-or-Resend mail, silent-or-BugSnag crash reporting. |
 | `prisma/` (under `backend/`) | `schema.prisma`, the migrations, the seed. |
@@ -118,14 +125,22 @@ recipes, vendors, units and the like) and reports stay whole.
 
 Upload → stored file → queue → worker → extraction → **review** → **confirm**.
 
-- Accepted: PDF, JPG, PNG, WEBP, AVIF, XLSX, DOC, DOCX, CSV, JSON, up to 15 MB, at an active location. A file
+- Accepted: PDF, JPG, PNG, WEBP, AVIF, XLSX, XLS (Excel 97-2003), DOC, DOCX, CSV, JSON, up to 15 MB, at an active location. A file
   holding several documents is split into one review item each.
 - The worker makes up to three attempts with an increasing delay; a document that cannot be read lands
   in *failed* with the reason, and only a failed document can be retried.
 - Spreadsheets are parsed locally in every configuration; PDFs, images and Word files go to the
-  model when `DOCUMENT_EXTRACTOR` is `gemini` (or `ai`), `pair` or `claude`, otherwise the stand-in answers
+  model when `DOCUMENT_EXTRACTOR` is `gemini` (or `ai`) or `claude`, otherwise the stand-in answers
   a PDF or an image with sample values and fails a Word file with a sentence saying no model
   is configured. `APP_ENV=production` refuses to start on the stand-in.
+- **Recipes and invoices are transcribed, then checked in code** (`transcribe.ts`, `line-checks.ts`). The model
+  copies names, amounts and units as printed and never computes; for text the application reads itself (Word,
+  workbooks, a PDF text layer) every printed line is numbered and the model answers with line numbers. Code turns
+  the text into quantities (fractions, ranges, sums such as "1 lb, 2 oz", catch weights) and checks every line
+  against the printed line it came from. A line that fails a check, a line that offers a choice ("X or Y"), and
+  every line read from a photo or a scan carries a reason in `check`; the review screen shows it amber
+  (`LINE_TO_CHECK`) until the line is edited. A line printed without an amount is kept with `amountMissing` and
+  shows an empty amount, never 0. Menus and sales reports keep the earlier single-call reading.
 - **Nothing is applied automatically.** The extracted values are shown for review, validated
   again when the person confirms, and applied in one transaction. A confirm is the only place a
   document moves prices, stock or sales; a second confirm answers 409.
@@ -142,15 +157,24 @@ Recipe cost is ingredients plus nested recipe contributions, computed bottom-up 
 graph; a circular relationship is refused. Lines are costed in the unit the ingredient is
 priced in. Conversions inside one dimension are built in; crossing dimensions (an egg priced by
 the kilogram) needs a rule under *Settings → Unit Conversions*; and a line whose unit reaches
-the priced unit by neither is refused. A nested recipe goes into its parent by the portion,
+the priced unit by neither is refused. A rule between a weight and a volume names its ingredient
+or belongs to one recipe, because a cup of flour and a cup of butter do not weigh the same; an
+older one kept for every ingredient still applies, marked *Applies to every ingredient, name
+one*, until it is changed. An organization may name units of its own under
+*Settings → Units* (to taste, handful); such a unit belongs to no dimension and is costed only
+through a rule an ingredient or a recipe keeps, set in the ingredient's *Additional units* or
+from the review of a document whose lines write it. A unit a rule or a recipe line still uses
+cannot be removed. A nested recipe goes into its parent by the portion,
 or by weight or volume once the nested recipe states what one batch makes (its yield); a
 unit that reaches neither is refused rather than silently counted as portions.
 
-**Recipe and menu costing runs on the organization's shared ingredient price.** Each location
-may carry its own price, vendor, reorder level and vendor code, and those are what purchasing,
-inventory value, waste value and price history read; the recipe screens say which price they
-cost on. Per-location recipe costing is a separate piece of work nobody has asked for.
-Food-cost variance weighs both its sides, theoretical and actual, at that same shared price.
+**Costs follow the location in the header.** Each location may carry its own price, vendor,
+reorder level and vendor code. With a location chosen, recipes, their sub-recipes, dishes,
+menus, a production batch, a recorded sale and food-cost variance are costed at the price that
+location pays, falling back to the organization's shared price where it has none; purchasing,
+inventory value, waste value and price history read the same price. With *All locations* chosen
+the shared price is used. The cost stored on a recipe stays on the shared price.
+`backend/test/location-costing.e2e-spec.ts` holds this.
 
 **Days are the organization's.** A day a person states (a waste, a sale, a batch, an invoice date,
 a reporting period) is a calendar day in the timezone set under *Settings*, stored at local
@@ -162,11 +186,16 @@ These are decisions, not omissions. Each one has a reason and most have a test.
 
 - **Sales and production do not move stock.** Only a confirmed invoice, a waste entry, a
   physical count or a movement recorded on the inventory screen (receive, use, adjust) does. Deducting on sale would double-count
-  once consumption is recorded, and the food-cost report is built on recorded use and waste.
+  once consumption is recorded, and the food-cost report's actual is opening stock plus purchases
+  minus closing stock per ingredient and location, the closing stock being the stock on hand less
+  what moved after the period; an ingredient with no physical count at its location is left out of
+  the actual, counted in the report's coverage, and left out of the theoretical cost the variance
+  compares the actual with.
 - **A confirmed document and the invoice it wrote cannot be deleted or rewritten.** They are
   the record of what moved; deleting them would let the same paper be received twice. An
   invoice typed by hand, which moved nothing, stays deletable.
 - **The same invoice number from the same vendor is refused a second time, at any location.**
+  An invoice that names no vendor is held to its number among the invoices that name none.
 - **A credit line (negative quantity) is recorded as written and moves nothing.** Returns are
   not deducted from stock.
 - **A line that cost nothing moves stock and leaves the price alone.** A free sample is not a
@@ -178,12 +207,29 @@ These are decisions, not omissions. Each one has a reason and most have a test.
   document recognition. Deletion is refused for anything still referred to, naming archiving as
   the way out.
 - **A location is archived, never deleted.**
-- **An approved purchase draft is a decision, not an order.** It is sent nowhere and moves no
-  stock; deliveries still arrive through a confirmed invoice. Vendor ordering APIs are out of
-  scope. A draft is an order to one vendor: an ingredient the location buys elsewhere is refused
-  on it, and each ingredient appears on a draft once.
-- **A purchase recommendation counts usage as the higher of sales-implied and recorded use,
-  plus waste**, never their sum, or a kitchen that records what it sells is counted twice. Each
+- **An approved order is open until it is delivered or cancelled, and is sent by a person.** The
+  application sends nothing: the order is downloaded as an Excel file or copied as text. Approving
+  moves no stock; deliveries still arrive through a confirmed invoice or a *receive* movement, and
+  what arrives is taken off the approved orders of the location, the oldest first (an invoice only
+  off the orders of its own vendor and those that name none). An order with nothing left to come
+  closes as *delivered* by itself, a line within 5% of what was ordered counting as complete;
+  *Mark delivered* closes one that came short. Orders approved before this was built were closed
+  as delivered by the migration. A draft is an order to one vendor: an ingredient the location buys
+  elsewhere is refused on it, and each ingredient appears on a draft once.
+- **A recommendation is demand until the next delivery + minimum stock − current stock − open
+  orders**, rounded up to whole packs where the vendor's product states one, and to whole units
+  otherwise. Days until the next delivery come from the delivery days of the vendor at the
+  location; a delivery expected today is not the next one. A vendor with no delivery days is covered
+  for the number of days on the screen (7 unless changed). A draft does not count as on order.
+- **Demand is calculated once a day and kept; stock is read now.** Each API process checks every
+  15 minutes for open locations whose own day has passed 4:00 with no forecast, and calculates it
+  from the last 28 days; opening *Purchasing* before that calculates it then. A manager recalculates
+  it with *Update forecast*. Choosing another length of history calculates that one on the spot and
+  replaces nothing.
+- **A rejected item stays rejected until the vendor's next delivery** (7 days without delivery
+  days), or until a manager restores it.
+- **Demand counts usage as the higher of sales-implied and recorded use, plus waste**, never their
+  sum, or a kitchen that records what it sells is counted twice. Each
   row names what it rests on: sales, recorded use, waste only, the deliveries received, or nothing
   but the reorder level. Deliveries stand in only where nothing was sold, used or wasted, because
   a delivery is what consumption comes out of; counting both would order twice.
@@ -197,10 +243,12 @@ These are decisions, not omissions. Each one has a reason and most have a test.
   With Stripe and a subscription in place the plan is switched with proration; a subscription the
   provider has reported as canceled is no longer on file, so the next choice opens a new checkout.
   An event about a different subscription of the same customer, or one older than an event already
-  applied, is recorded and changes nothing, with one exception: a completed checkout still records
+  applied, is recorded and changes nothing, and so is a late payment of a subscription that has
+  ended, which would otherwise reopen the account with nothing on file; with one exception: a completed checkout still records
   which plan and subscription were bought, because Stripe does not deliver events in order and the
-  first invoice may arrive before the checkout that started it. A failed payment with no paid
-  period on record starts the grace period from the failure.
+  first invoice may arrive before the checkout that started it. The grace period of a failed
+  payment starts at the failure, not at the end of the period on record: Stripe moves a subscription
+  into its next period before the payment for it goes through.
 - **A location is saved even when the billing provider cannot be reached** to update the number
   of billed locations; the count is corrected by the next change.
 - **A deactivated organization cannot sign in**, and deactivating it ends every member's
@@ -230,7 +278,7 @@ These are decisions, not omissions. Each one has a reason and most have a test.
 
 | Concern | Stand-in (default) | Real service | Switched by |
 |---|---|---|---|
-| Document extraction | deterministic; spreadsheets parsed locally, PDFs and images answered with sample values | Gemini, a Gemini pair, or Claude | `DOCUMENT_EXTRACTOR=gemini` or `pair` + `GEMINI_API_KEY`, or `DOCUMENT_EXTRACTOR=claude` + `ANTHROPIC_API_KEY` |
+| Document extraction | deterministic; spreadsheets parsed locally, PDFs and images answered with sample values | Gemini or Claude | `DOCUMENT_EXTRACTOR=gemini` + `GEMINI_API_KEY`, or `DOCUMENT_EXTRACTOR=claude` + `ANTHROPIC_API_KEY` |
 | Mail | nothing sent; links returned to the administrator | Resend | `MAIL_PROVIDER=resend` + `RESEND_API_KEY` + `MAIL_FROM` |
 | Billing | a plan is recorded directly; webhook signed with a shared secret | Stripe Checkout, Customer Portal, signed webhooks | `BILLING_PROVIDER=stripe` + `STRIPE_SECRET_KEY` + `STRIPE_WEBHOOK_SECRET` + three `STRIPE_PRICE_*` |
 | Document storage | a local directory | S3, or an S3-compatible store such as MinIO | `STORAGE_PROVIDER=s3` + `S3_BUCKET` (+ `AWS_REGION`, `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE`) |
@@ -244,17 +292,29 @@ session cookies a response sets and the Stripe signature are redacted.
 
 ## Open items
 
-- **Stripe has not been exercised live.** The driver is written against the SDK and its event
-  mapping is proved by signing test events, but no real Checkout Session or Customer Portal
-  has been clicked through. When keys arrive: set the variables, run
-  `stripe listen --latest --forward-to <api>/api/billing/webhook`, complete one checkout, and watch
-  the subscription turn *Active*. The webhook endpoint registered in the dashboard should carry the
-  API version the `stripe` package pins (see `PROVIDERS.md`). A paid invoice sets the period end
+The open technical items:
+
+- **Production runs on the client's VPS** (Hostinger, Ubuntu 24.04) under Nginx and PM2, at
+  `thesweetmanstandard.com` and `api.thesweetmanstandard.com`, with PostgreSQL 17, Redis and daily
+  backups on the same server. A push to `main` is deployed automatically once CI passes; the
+  runbook is [`deploy/production/README.md`](deploy/production/README.md). TLS certificates are
+  issued once the DNS records point at the server.
+- **Stripe has run in test mode only.** A test-mode checkout, a plan change, the Customer
+  Portal and a cancellation were clicked through against Stripe's test mode on 23.09.2026 and
+  again on 12.11.2026, and the demonstration environment has run on a Stripe test-mode account
+  since 24.09.2026. Not yet exercised against Stripe: a failed renewal (*Past due*) and billing
+  per location. No live key has been used. When the live keys arrive: set the variables, register
+  the webhook, complete one checkout and watch the subscription turn *Active*. The webhook
+  endpoint registered in the dashboard should carry the API version the `stripe` package pins
+  (see `PROVIDERS.md`). A paid invoice sets the period end
   from the latest line-item period on the invoice, which is the subscription's service period; an
   invoice with no such line leaves the recorded period untouched.
-- **Neither extraction model has been run against real documents with a key of the client's
-  own.** Both drivers are exercised against recorded answers, which proves the request each sends
-  and how its answer is read, not what the model extracts.
+- **Reading by a model was measured on 16.11.2026 with the client's acceptance test**
+  (`crazie450-prog/nexus-extraction-tests`: 130 documents, 3 runs each, Gemini `gemini-3.8-flash`). Before this
+  change the application scored 71.6% line accuracy with 1,140 unflagged errors; after it, about 99.2% (95% interval
+  above 98%), every "X or Y" line flagged, every trap file refused, no failed job, about 9.6% of lines flagged for
+  review. Run it again before any change to prompts, models, file readers or checks ships. The test's adapter
+  (`adapters/nexus-backend/export-results.ts`) must report `check` as the review flag.
 - **The extraction accuracy benchmark** (`npm run benchmark:extraction` in `backend/`) runs
   against the fixtures in `backend/test/`; scoring it on real documents needs a sample agreed
   with the client and a key of the client's own. Figures produced on the stand-in describe the

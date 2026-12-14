@@ -25,7 +25,7 @@ export function unitsReachableFrom(
   recipeIds: string[] = []
 ) {
   const anchor = catalogue.find((u) => u.value === unit)
-  if (!anchor) return catalogue
+  if (!anchor) return catalogue.filter((u) => !u.id)
 
   const applicable = rules.filter(
     (r) =>
@@ -63,4 +63,13 @@ export function convertWithin(
   const right = catalogue.find((u) => u.value === to)
   if (!left || !right || left.dimension !== right.dimension) return null
   return (quantity * left.perBase) / right.perBase
+}
+
+export function stockUnitFor(catalogue: UnitDescriptor[], written: string): string {
+  const spelled = written.trim().toLowerCase()
+  const unit = catalogue.find((u) => !u.id && (u.value === spelled || `${u.value}s` === spelled))
+  if (!unit || unit.dimension === 'mass') return 'kg'
+  if (unit.dimension === 'volume') return 'l'
+  if (unit.dimension === 'count') return 'ea'
+  return unit.value
 }

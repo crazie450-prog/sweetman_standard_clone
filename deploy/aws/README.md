@@ -88,7 +88,7 @@ Then create the RDS instance, the ElastiCache cluster, the load balancer with it
 groups and certificates, and the two ECS services — API first, as the rest of
 [`DEPLOYMENT.md`](../../DEPLOYMENT.md) describes. The API task applies migrations on start.
 
-`secret.json` holds `DATABASE_URL`, `REDIS_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` and
+`secret.json` holds `DATABASE_URL`, `DATABASE_SYSTEM_URL`, `REDIS_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` and
 `BILLING_WEBHOOK_SECRET`. As a service moves from its stand-in to a real provider, add its key to
 the secret, add a matching entry under `secrets` in the task definition, change the provider
 variable under `environment`, and register a new revision — see [`PROVIDERS.md`](../../PROVIDERS.md).

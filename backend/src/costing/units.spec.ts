@@ -4,6 +4,7 @@ import {
   dimensionOf,
   isConvertible,
   normalizeUnit,
+  recipeUnit,
   unitCatalogue,
 } from './units'
 import { conversionsFor } from './costing.service'
@@ -28,9 +29,25 @@ describe('normalizeUnit', () => {
     for (const written of ['t', 'tsp.', 'teaspoons']) {
       expect(normalizeUnit(written)).toBe('tsp')
     }
-    for (const written of ['c', 'C', 'cups', 'quarts']) {
+    for (const written of ['cups', 'quarts']) {
       expect(dimensionOf(written)).toBe('volume')
     }
+    for (const written of ['c', 'C', 'c.']) {
+      expect(normalizeUnit(recipeUnit(written))).toBe('cup')
+      expect(dimensionOf(recipeUnit(written))).toBe('volume')
+    }
+  })
+
+  test('outside a recipe a bare c is no cup, and the case letters CS are not read as one', () => {
+    for (const written of ['c', 'C', 'CS', 'cs']) {
+      expect(normalizeUnit(written)).not.toBe('cup')
+      expect(dimensionOf(written)).toBeNull()
+    }
+    expect(convertQuantity(1, 'CS', 'l')).toBeNull()
+    expect(convertQuantity(1, 'c', 'ml')).toBeNull()
+    expect(recipeUnit('CS')).toBe('CS')
+    expect(recipeUnit('tbsp')).toBe('tbsp')
+    expect(recipeUnit('cups')).toBe('cups')
   })
 
   test('an unknown unit is lowercased and read in the singular', () => {

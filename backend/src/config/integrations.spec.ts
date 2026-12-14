@@ -5,6 +5,7 @@ import {
   integrations,
   storageChoice,
 } from './integrations'
+import { validateEnv } from './env.validation'
 
 describe('integrations', () => {
   it('names the environment from APP_ENV, or from NODE_ENV when it is not stated', () => {
@@ -17,14 +18,30 @@ describe('integrations', () => {
   it('keeps the older switches meaning what they meant', () => {
     expect(extractorChoice({ DOCUMENT_EXTRACTOR: 'ai' })).toBe('gemini')
     expect(extractorChoice({})).toBe('stub')
-    expect(extractorChoice({ DOCUMENT_EXTRACTOR: 'pair' })).toBe('pair')
-    expect(
-      integrations({ DOCUMENT_EXTRACTOR: 'pair' }).find((i) => i.service === 'documents')?.note,
-    ).toBe('Documents are read by Gemini in two steps: a draft, then a check by a second model')
     expect(storageChoice({ S3_BUCKET: 'nexus' })).toBe('s3')
     expect(storageChoice({ S3_BUCKET: 'nexus', STORAGE_PROVIDER: 'local' })).toBe('local')
     expect(errorReporterChoice({ BUGSNAG_API_KEY: 'k' })).toBe('bugsnag')
     expect(errorReporterChoice({ BUGSNAG_API_KEY: 'k', ERROR_REPORTER: 'none' })).toBe('none')
+  })
+
+  it('knows no pair mode: the switch reads pair as no model, and the start refuses it with the values it takes', () => {
+    expect(extractorChoice({ DOCUMENT_EXTRACTOR: 'pair' })).toBe('stub')
+    expect(
+      integrations({ DOCUMENT_EXTRACTOR: 'gemini' }).find((i) => i.service === 'documents')?.note,
+    ).toBe('Documents are read by Gemini')
+    expect(() =>
+      validateEnv({
+        DATABASE_URL: 'postgresql://nexus:nexus@localhost:5432/nexus',
+        DATABASE_SYSTEM_URL: 'postgresql://nexus:nexus@localhost:5432/nexus',
+        REDIS_URL: 'redis://localhost:6379',
+        JWT_ACCESS_SECRET: 'a'.repeat(32),
+        JWT_REFRESH_SECRET: 'b'.repeat(32),
+        DOCUMENT_EXTRACTOR: 'pair',
+        GEMINI_API_KEY: 'k',
+      }),
+    ).toThrow(
+      /DOCUMENT_EXTRACTOR: Invalid option: expected one of "stub"\|"ai"\|"gemini"\|"claude"/,
+    )
   })
 
   it('reports every service as a stand-in when nothing is configured', () => {

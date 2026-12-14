@@ -17,6 +17,7 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  QueryErrorRow,
 } from '@/components/ui'
 import { ROLE_LABELS } from '@/lib/api/services'
 import { formatDate } from '@/lib/utils/format'
@@ -27,7 +28,13 @@ export default function AdminUsersPage() {
   const [q, setQ] = useState('')
   const needle = q.trim()
   const [offset, setOffset] = usePageOffset(needle)
-  const { data: page, isLoading } = useQuery({
+  const {
+    data: page,
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery({
     ...queries.adminUsers(needle, { offset, limit: PAGE_SIZE }),
     enabled: needle.length > 0,
   })
@@ -65,7 +72,15 @@ export default function AdminUsersPage() {
             <TableEmpty colSpan={6}>Type part of an email or a name to search.</TableEmpty>
           )}
           {needle && isLoading && <TableEmpty colSpan={6}>Searching…</TableEmpty>}
-          {needle && !isLoading && users.length === 0 && (
+          {needle && isLoadingError && (
+            <QueryErrorRow
+              colSpan={6}
+              title="The accounts could not be searched."
+              error={error}
+              onRetry={refetch}
+            />
+          )}
+          {needle && !isLoading && !isLoadingError && users.length === 0 && (
             <TableEmpty colSpan={6}>No account matches.</TableEmpty>
           )}
           {needle &&

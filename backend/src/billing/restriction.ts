@@ -4,6 +4,7 @@ export interface BillingRecord {
   subscriptionStatus: SubscriptionState
   trialEndsAt: Date | null
   currentPeriodEnd: Date | null
+  pastDueSince?: Date | null
 }
 
 export interface Restriction {
@@ -35,7 +36,12 @@ export function restriction(org: BillingRecord, now: Date, graceDays: number): R
     return { restricted: false, warning: false, reason: null }
   }
   if (org.subscriptionStatus === 'past_due') {
-    if (!org.currentPeriodEnd) {
+    // Stripe has already moved the period on by the time a renewal fails, so the earlier of the two
+    // is the day the account stopped being paid for.
+    const unpaidFrom = [org.currentPeriodEnd, org.pastDueSince]
+      .filter((d): d is Date => Boolean(d))
+      .sort((a, b) => a.getTime() - b.getTime())[0]
+    if (!unpaidFrom) {
       return {
         restricted: true,
         warning: false,
@@ -43,7 +49,7 @@ export function restriction(org: BillingRecord, now: Date, graceDays: number): R
           'The last payment failed and no paid period is on record. Everything can still be read; changes are refused until the payment goes through on the Subscription page.',
       }
     }
-    const deadline = org.currentPeriodEnd.getTime() + graceDays * DAY
+    const deadline = unpaidFrom.getTime() + graceDays * DAY
     if (deadline < now.getTime()) {
       return {
         restricted: true,
@@ -55,7 +61,7 @@ export function restriction(org: BillingRecord, now: Date, graceDays: number): R
     return {
       restricted: false,
       warning: true,
-      reason: `The last payment failed. Changes keep working for ${graceDays} days after the paid period; update the payment method on the Subscription page.`,
+      reason: `The last payment failed. Changes keep working for ${graceDays} days after it; update the payment method on the Subscription page.`,
     }
   }
   return { restricted: false, warning: false, reason: null }

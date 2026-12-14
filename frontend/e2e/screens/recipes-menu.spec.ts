@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
 import {
   apiGet,
   apiUrl,
@@ -11,6 +12,9 @@ import {
   switchLocation,
   workAtFirstLocation,
   written,
+  leaveUnsaved,
+  choicesOf,
+  pickOption,
 } from '../helpers'
 
 type MenuItem = { name: string; cost: number; price: number }
@@ -103,6 +107,7 @@ test.describe('Recipe costing', () => {
     expect(offered, 'a volume does not reach a weight').not.toContain('Litre (l)')
     await expect(dialog(page).getByText(/A batch makes 2.7 kg/)).toBeVisible()
     await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+    await leaveUnsaved(page)
 
     await page.getByRole('button', { name: /^Edit/ }).first().click()
     await expect(dialog(page).getByLabel('Batch yield')).toBeVisible()
@@ -245,7 +250,7 @@ test.describe('Recipe costing', () => {
     await settled(page)
     await page.getByLabel('Recipe name').fill('Probe Unfilled Line')
     await page.getByRole('button', { name: 'Continue' }).click()
-    await page.getByLabel('Ingredient').selectOption({ label: 'Eggs' })
+    await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), 'Eggs')
     await page.getByRole('button', { name: 'Continue' }).click()
     await page.getByRole('button', { name: 'Create Recipe' }).click()
     await expect(page.getByText(/Line 1 needs a quantity/)).toBeVisible()
@@ -261,23 +266,29 @@ test.describe('Recipe costing', () => {
     await settled(page)
     await page.getByLabel('Recipe name').fill('Probe Searched Line')
     await page.getByRole('button', { name: 'Continue' }).click()
-    const picker = page.getByLabel('Ingredient')
-    const all = await picker.locator('option:not([value=""])').count()
-    expect(await picker.locator('optgroup').count()).toBeGreaterThan(1)
+    const picker = page.getByRole('combobox', { name: 'Ingredient' })
+    const list = choicesOf(picker)
+    const names = list.locator('[role="option"]:not([aria-disabled="true"])')
+    await picker.click()
+    await expect(list).toBeVisible()
+    const all = await names.count()
+    expect(await list.getByRole('group').count()).toBeGreaterThan(1)
 
-    await page.getByLabel('Type to narrow the list below').fill('unsalted')
-    await expect(picker.locator('option:not([value=""])')).toHaveText(['Unsalted Butter'])
-    await expect(page.getByText(`1 of ${all} shown`)).toBeVisible()
-    await picker.selectOption({ label: 'Unsalted Butter' })
+    await picker.fill('unsalted')
+    await expect(names).toHaveText(['Unsalted Butter'])
+    await pickOption(picker, 'Unsalted Butter')
+    await expect(picker).toHaveValue('Unsalted Butter')
 
-    await page.getByLabel('Type to narrow the list below').fill('dairy')
-    const dairy = await picker.locator('option:not([value=""])').allTextContents()
+    await picker.click()
+    await picker.fill('dairy')
+    const dairy = await names.allTextContents()
     expect(dairy).toContain('Unsalted Butter')
     expect(dairy.length).toBeLessThan(all)
 
-    await page.getByLabel('Type to narrow the list below').fill('no such thing')
-    await expect(picker).toHaveValue(/./)
-    await expect(picker.locator('option[disabled]')).toHaveText('Nothing matches "no such thing"')
+    await picker.fill('no such thing')
+    await expect(list.getByRole('option')).toHaveText('No match')
+    await picker.press('Escape')
+    await expect(picker).toHaveValue('Unsalted Butter')
   })
 
   test('an ingredient the catalogue lacks is added from the recipe without leaving it', async ({
@@ -298,8 +309,8 @@ test.describe('Recipe costing', () => {
 
     await expect(page).toHaveURL(/\/recipes\/new$/)
     await expect(page.getByLabel('Recipe name')).toHaveCount(0)
-    const picker = page.getByLabel('Ingredient')
-    await expect(picker.locator('option:checked')).toHaveText(name)
+    const picker = page.getByRole('combobox', { name: 'Ingredient' })
+    await expect(picker).toHaveValue(name)
     await expect(page.getByLabel('Unit', { exact: true })).toHaveValue('g')
 
     const made = (
@@ -335,16 +346,21 @@ test.describe('Recipe costing', () => {
     try {
       await page.goto(`/recipes/${recipe.id}`)
       await settled(page)
+      const valuesIn = (selector: string) =>
+        dialog(page)
+          .getByLabel('Unit', { exact: true })
+          .locator(selector)
+          .evaluateAll((all) => all.map((o) => (o as HTMLOptionElement).value))
       const unitOfLine = async () => {
         await page.getByRole('button', { name: 'Edit Recipe' }).click()
-        const options = await dialog(page)
-          .getByLabel('Unit', { exact: true })
-          .locator('option')
-          .evaluateAll((all) => all.map((o) => (o as HTMLOptionElement).value))
+        const reached = await valuesIn(':scope > option')
+        const needing = await valuesIn('optgroup[label="Needs a conversion"] > option')
         await dialog(page).getByRole('button', { name: 'Cancel' }).click()
-        return options
+        return { reached, needing }
       }
-      expect(await unitOfLine()).not.toContain('cup')
+      const before = await unitOfLine()
+      expect(before.reached).not.toContain('cup')
+      expect(before.needing).toContain('cup')
 
       await expect(page.getByRole('button', { name: '+ Add conversion' })).toBeVisible()
       await page.getByRole('button', { name: '+ Add conversion' }).click()
@@ -360,7 +376,9 @@ test.describe('Recipe costing', () => {
         has: page.getByRole('heading', { name: 'Unit conversions in this recipe' }),
       })
       await expect(card.getByRole('cell', { name: 'Unsalted Butter' }).first()).toBeVisible()
-      expect(await unitOfLine()).toContain('cup')
+      const after = await unitOfLine()
+      expect(after.reached).toContain('cup')
+      expect(after.needing).not.toContain('cup')
 
       await page.getByRole('button', { name: 'Edit Recipe' }).click()
       await dialog(page).getByLabel('Unit', { exact: true }).selectOption('cup')
@@ -396,9 +414,10 @@ test.describe('Recipe costing', () => {
     await page.goto(`/recipes/${steak.id}`)
     await settled(page)
     await page.getByRole('button', { name: 'Delete' }).first().click()
+    await expect(dialog(page)).toContainText('with production recorded')
     await dialog(page).getByRole('button', { name: 'Delete' }).click()
 
-    await expectToast(page, /cannot be deleted/i)
+    await expectToast(page, /Steak Frites is on the menu items? .+; take it off/)
     await expect(page).toHaveURL(new RegExp(`/recipes/${steak.id}$`))
   })
 
@@ -930,7 +949,7 @@ test.describe('An archived ingredient a recipe already uses', () => {
       await page.goto(`/recipes/${wellington.id}`)
       await settled(page)
       const select = page.getByLabel('Ingredient').first()
-      await expect(select).toHaveValue(line.ingredientId)
+      await expect(select).toHaveValue(`${line.name} (archived)`)
     } finally {
       await page.request.patch(apiUrl(`/api/ingredients/${line.ingredientId}`), {
         data: { isActive: true },
@@ -944,15 +963,76 @@ test.describe('Where a cost comes from', () => {
     await signInAs(page, 'owner')
 
     const named = [
-      ['/recipes', "costed on the organization's shared ingredient prices"],
-      ['/menu', "costed on the organization's shared ingredient prices"],
-      ['/analytics/food-cost', "both on the organization's shared ingredient prices"],
+      ['/recipes', 'costed at the ingredient prices of the location in the header'],
+      ['/menu', 'costed at the ingredient prices of the location in the header'],
+      ['/analytics/food-cost', 'both at the ingredient prices of the location in the header'],
     ] as const
 
     for (const [path, phrase] of named) {
       await page.goto(path)
       await settled(page)
       await expect(page.getByText(phrase, { exact: false }).first()).toBeVisible()
+    }
+  })
+
+  test('a recipe and its dish cost the price of the location in the header, and the shared price under All locations', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    const locationId = await workAtFirstLocation(page)
+    const stamp = Date.now()
+    const made = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name: `Probe Saffron ${stamp}`, unit: 'kg', costPerUnit: 10 },
+    })
+    expect(made.ok()).toBeTruthy()
+    const ingredientId = ((await made.json()) as { id: string }).id
+    const recipe = await page.request.post(apiUrl('/api/recipes'), {
+      data: {
+        name: `Probe Saffron Rice ${stamp}`,
+        portions: 1,
+        ingredients: [{ ingredientId, quantity: 1, unit: 'kg' }],
+      },
+    })
+    expect(recipe.ok()).toBeTruthy()
+    const recipeId = ((await recipe.json()) as { id: string }).id
+    const dish = await page.request.post(apiUrl('/api/menu-items'), {
+      data: {
+        name: `Probe Saffron Plate ${stamp}`,
+        price: 50,
+        recipes: [{ recipeId, portions: 1 }],
+      },
+    })
+    expect(dish.ok()).toBeTruthy()
+    const dishId = ((await dish.json()) as { id: string }).id
+    const priced = await page.request.patch(apiUrl(`/api/ingredients/${ingredientId}`), {
+      headers: { 'X-Location-Id': locationId },
+      data: { costPerUnit: 13.37 },
+    })
+    expect(priced.ok()).toBeTruthy()
+    try {
+      await page.goto('/recipes')
+      await settled(page)
+      await page.getByRole('button', { name: 'Table view' }).click()
+      const recipeRow = dataRows(page).filter({ hasText: `Probe Saffron Rice ${stamp}` })
+      await expect(recipeRow).toContainText('$13.37')
+
+      await page.goto('/menu')
+      await settled(page)
+      const dishRow = dataRows(page).filter({ hasText: `Probe Saffron Plate ${stamp}` })
+      await expect(dishRow).toContainText('$13.37')
+
+      await switchLocation(page, 'All locations')
+      await expect(dishRow).toContainText('$10.00')
+      await page.goto('/recipes')
+      await settled(page)
+      await page.getByRole('button', { name: 'Table view' }).click()
+      await expect(recipeRow).toContainText('$10.00')
+    } finally {
+      await page.request.delete(apiUrl(`/api/menu-items/${dishId}`))
+      await page.request.delete(apiUrl(`/api/recipes/${recipeId}`))
+      await page.request.patch(apiUrl(`/api/ingredients/${ingredientId}`), {
+        data: { isActive: false },
+      })
     }
   })
 })
@@ -1599,7 +1679,7 @@ test.describe('Unit conversions', () => {
     const before = await dataRows(page).count()
 
     await page.getByRole('button', { name: '+ Add Conversion' }).first().click()
-    await dialog(page).getByLabel('Ingredient').selectOption({ label: 'Eggs' })
+    await pickOption(dialog(page).getByRole('combobox', { name: 'Ingredient' }), 'Eggs')
     await dialog(page).getByLabel('From unit').selectOption('ea')
     await dialog(page).getByLabel('To unit').selectOption('kg')
     await dialog(page).getByLabel('Factor').fill('0.05')
@@ -1653,9 +1733,8 @@ test.describe('Unit conversions', () => {
       await page.goto('/settings/units')
       await settled(page)
       await dataRows(page).filter({ hasText: 'Eggs' }).getByRole('button', { name: 'Edit' }).click()
-      const field = dialog(page).getByLabel('Ingredient')
-      await expect(field).toHaveValue(eggs.id)
-      await expect(field.locator('option:checked')).toHaveText('Eggs (archived)')
+      const field = dialog(page).getByRole('combobox', { name: 'Ingredient' })
+      await expect(field).toHaveValue('Eggs (archived)')
     } finally {
       await page.request.patch(apiUrl(`/api/ingredients/${eggs.id}`), { data: { isActive: true } })
       await page.request.delete(apiUrl(`/api/unit-conversions/${id}`))
@@ -1718,6 +1797,141 @@ test.describe('Unit conversions', () => {
   })
 })
 
+test.describe('Units of the organization', () => {
+  test('a unit of its own is added, listed beside the built-in ones and removed', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/settings/measures')
+    await settled(page)
+    const own = page.getByRole('region', { name: 'Your units' })
+    await expect(own).toContainText('to taste')
+    await expect(page.getByRole('region', { name: 'Weight' })).toContainText('Kilogram')
+
+    const name = `scoop ${Date.now().toString(36).slice(-4)}`
+    await own.getByLabel('New unit').fill(name)
+    await own.getByRole('button', { name: 'Add' }).click()
+    await expectToast(page, /added/i)
+    await expect(own).toContainText(name)
+
+    await own.getByLabel('New unit').fill('Kilos')
+    await own.getByRole('button', { name: 'Add' }).click()
+    await expectToast(page, /already in the catalogue/i)
+
+    await own.getByRole('button', { name: `Remove ${name}` }).click()
+    await dialog(page).getByRole('button', { name: 'Remove' }).click()
+    await expectToast(page, /removed/i)
+    await page.reload()
+    await settled(page)
+    await expect(page.getByRole('region', { name: 'Your units' })).not.toContainText(name)
+  })
+
+  test('an ingredient keeps an additional unit and says how much one of it is', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    const name = `Browser Pepper ${Date.now()}`
+    const made = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name, unit: 'kg', costPerUnit: 20 },
+    })
+    expect(made.ok()).toBeTruthy()
+    const { id } = (await made.json()) as { id: string }
+    try {
+      await page.goto('/ingredients')
+      await settled(page)
+      await page.getByPlaceholder('Search ingredients…').fill(name)
+      await dataRows(page).filter({ hasText: name }).getByRole('button', { name: 'Edit' }).click()
+      await dialog(page).getByRole('button', { name: '+ Add unit' }).click()
+      await dialog(page).getByLabel('Additional unit 1').selectOption('to taste')
+      await dialog(page).getByLabel('to taste in kg').fill('0.05')
+      await written(page, () =>
+        dialog(page).getByRole('button', { name: 'Save Ingredient' }).click()
+      )
+      await expectToast(page, /updated/i)
+
+      const rules = await apiGet<
+        { ingredientId: string | null; fromUnit: string; toUnit: string; factor: number }[]
+      >(page, '/api/unit-conversions')
+      expect(
+        rules
+          .filter((r) => r.ingredientId === id)
+          .map(({ fromUnit, toUnit, factor }) => ({ fromUnit, toUnit, factor }))
+      ).toEqual([{ fromUnit: 'to taste', toUnit: 'kg', factor: 0.05 }])
+
+      await dataRows(page).filter({ hasText: name }).getByRole('button', { name: 'Edit' }).click()
+      await expect(dialog(page).getByLabel('Additional unit 1')).toHaveValue('to taste')
+      await expect(dialog(page).getByLabel('to taste in kg')).toHaveValue('0.05')
+      await dialog(page).getByRole('button', { name: 'Remove to taste' }).click()
+      await written(page, () =>
+        dialog(page).getByRole('button', { name: 'Save Ingredient' }).click()
+      )
+      await expectToast(page, /updated/i)
+      await expect
+        .poll(async () =>
+          (await apiGet<{ ingredientId: string | null }[]>(page, '/api/unit-conversions')).filter(
+            (r) => r.ingredientId === id
+          )
+        )
+        .toEqual([])
+    } finally {
+      await page.request.delete(apiUrl(`/api/ingredients/${id}`))
+    }
+  })
+
+  test('an additional unit reads in the unit its conversion was written in, and one that fails to save is named', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    const name = `Browser Salt ${Date.now()}`
+    const made = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name, unit: 'kg', costPerUnit: 2 },
+    })
+    const { id } = (await made.json()) as { id: string }
+    const rule = await page.request.post(apiUrl('/api/unit-conversions'), {
+      data: { ingredientId: id, fromUnit: 'to taste', toUnit: 'kg', factor: 0.01 },
+    })
+    expect(rule.ok()).toBeTruthy()
+    try {
+      await page.goto('/ingredients')
+      await settled(page)
+      await page.getByPlaceholder('Search ingredients…').fill(name)
+      await dataRows(page).filter({ hasText: name }).getByRole('button', { name: 'Edit' }).click()
+      await dialog(page).getByLabel('Base unit').selectOption('g')
+      await expect(dialog(page).getByLabel('to taste in kg')).toHaveValue('0.01')
+
+      await page.route('**/api/unit-conversions', (route) =>
+        route.request().method() === 'POST'
+          ? route.fulfill({
+              status: 400,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: { code: 'X', message: 'The rule was refused' } }),
+            })
+          : route.fallback()
+      )
+      await dialog(page).getByRole('button', { name: '+ Add unit' }).click()
+      await dialog(page).getByLabel('Additional unit 2').selectOption('ea')
+      await dialog(page).getByLabel('ea in g').fill('50')
+      await dialog(page).getByRole('button', { name: 'Save Ingredient' }).click()
+      await expectToast(
+        page,
+        'Ingredient updated, but its additional units were not saved: The rule was refused'
+      )
+      await expect(dialog(page)).toHaveCount(0)
+      await page.unroute('**/api/unit-conversions')
+      const saved = await apiGet<{ id: string; unit: string }[]>(page, '/api/ingredients')
+      expect(saved.find((i) => i.id === id)?.unit).toBe('g')
+    } finally {
+      const rules = await apiGet<{ id: string; ingredientId: string | null }[]>(
+        page,
+        '/api/unit-conversions'
+      )
+      for (const r of rules.filter((x) => x.ingredientId === id))
+        await page.request.delete(apiUrl(`/api/unit-conversions/${r.id}`))
+      await page.request.delete(apiUrl(`/api/ingredients/${id}`))
+    }
+  })
+})
+
 test.describe('Recipe import', () => {
   test('an uploaded recipe becomes a recipe with its lines and a cost', async ({ page }) => {
     await signInAs(page, 'owner')
@@ -1751,14 +1965,6 @@ test.describe('Recipe import', () => {
       })
 
     await expectToast(page, /1 file sent for reading/)
-    await expect(page).toHaveURL(/\/recipes$/)
-    await expect(page.getByRole('status').filter({ hasText: 'waiting for review' })).toBeVisible({
-      timeout: 20000,
-    })
-    await expect(page.getByRole('status').filter({ hasText: 'waiting for review' })).toHaveText(
-      /\d+ recipes? (is|are) waiting for review/
-    )
-    await page.getByRole('link', { name: 'Review in Documents' }).click()
     await expect(page).toHaveURL(/\/documents\?type=recipe$/)
     await expect(page.getByLabel('Show')).toHaveValue('recipe')
     const row = page.locator('tbody tr').filter({ hasText: fileName })
@@ -1769,7 +1975,7 @@ test.describe('Recipe import', () => {
     await expect(window.getByRole('columnheader', { name: 'Ingredient' })).toBeVisible()
     const unresolved = window.locator('tbody tr').filter({ hasText: rawName }).last()
     await expect(unresolved).toBeVisible()
-    await unresolved.locator('select').selectOption({ label: 'Eggs' })
+    await pickOption(unresolved.getByRole('combobox', { name: 'Reads as' }), 'Eggs')
     await expectToast(page, /mapped/i)
 
     await window.getByRole('button', { name: /Confirm/ }).click()
@@ -1853,6 +2059,7 @@ test.describe('Category names at a desktop width', () => {
     await page.goto('/settings/categories')
     await settled(page)
     const names = page.getByRole('main').locator('[title]')
+    await expect(names.first()).toBeVisible()
     const cut = await names.evaluateAll((els) =>
       els
         .filter((el) => (el as HTMLElement).scrollWidth > (el as HTMLElement).clientWidth)
@@ -1862,3 +2069,526 @@ test.describe('Category names at a desktop width', () => {
     expect(cut, 'names cut short').toEqual([])
   })
 })
+
+test.describe('A recipe line in a unit of another kind', () => {
+  const bridgeOf = (page: Page) =>
+    dialog(page).filter({ has: page.getByRole('heading', { name: /^How many / }) })
+
+  for (const width of [1440, 390]) {
+    test.describe(`in the new recipe wizard at ${width} px`, () => {
+      test.use({ viewport: { width, height: 900 } })
+
+      test('a cup line against an ingredient priced by the piece is bridged inline and saved', async ({
+        page,
+      }) => {
+        await signInAs(page, 'manager')
+        const stamp = Date.now()
+        const fish = `Probe Kanpachi ${width} ${stamp}`
+        const recipe = `Probe Kanpachi Crudo ${width} ${stamp}`
+        const made = await page.request.post(apiUrl('/api/ingredients'), {
+          data: { name: fish, unit: 'ea', costPerUnit: 12 },
+        })
+        expect(made.ok()).toBeTruthy()
+        const fishId = ((await made.json()) as { id: string }).id
+        try {
+          await page.goto('/recipes/new')
+          await settled(page)
+          await page.getByLabel('Recipe name').fill(recipe)
+          await page.getByRole('button', { name: 'Continue' }).click()
+          await page.getByLabel('Qty').fill('2')
+          await page.getByLabel('Unit', { exact: true }).selectOption('cup')
+          await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), fish)
+          await expect(page.getByLabel('Unit', { exact: true })).toHaveValue('cup')
+          await page.getByRole('button', { name: 'Continue' }).click()
+          await page.getByRole('button', { name: 'Create Recipe' }).click()
+
+          const bridge = bridgeOf(page)
+          await expect(
+            bridge.getByRole('heading', { name: `How many each is one cup of ${fish}?` })
+          ).toBeVisible()
+          await expect(bridge.getByLabel('From unit')).toHaveValue('cup')
+          await expect(bridge.getByLabel('To unit')).toHaveValue('ea')
+          await page.screenshot({
+            path: test.info().outputPath(`recipe-bridge-${width}-prefilled.png`),
+            fullPage: true,
+            animations: 'disabled',
+          })
+
+          await bridge.getByLabel('From unit').selectOption('ea')
+          await bridge.getByLabel('To unit').selectOption('ml')
+          await bridge.getByLabel('Factor').fill('250')
+          await bridge.getByRole('button', { name: 'Save and retry' }).click()
+          await expectToast(page, 'Recipe created')
+          await expect(page).toHaveURL(/\/recipes\/(?!new$)[^/]+$/)
+          await settled(page)
+          await expect(page.locator('tbody tr').filter({ hasText: fish })).toContainText('2 cup')
+          const id = new URL(page.url()).pathname.split('/').pop()!
+          expect((await apiGet<{ cost: number }>(page, `/api/recipes/${id}`)).cost).toBeCloseTo(
+            ((2 * 236.5882365) / 250) * 12,
+            1
+          )
+
+          await page.getByRole('button', { name: 'Edit Recipe' }).click()
+          const unit = dialog(page).getByLabel('Unit', { exact: true }).first()
+          await expect(unit).toHaveValue('cup')
+          const offered = await unit.locator('option').allTextContents()
+          expect(offered, 'cup is reached through the recorded conversion').toContain('Cup (cup)')
+          expect(offered).toContain('Millilitre (ml)')
+          await page.screenshot({
+            path: test.info().outputPath(`recipe-bridge-${width}-cup-offered.png`),
+            fullPage: true,
+            animations: 'disabled',
+          })
+          await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+        } finally {
+          const rows = await apiGet<{ id: string; name: string }[]>(page, '/api/recipes')
+          for (const row of rows.filter((r) => r.name === recipe))
+            await page.request.delete(apiUrl(`/api/recipes/${row.id}`))
+          await page.request.delete(apiUrl(`/api/ingredients/${fishId}`))
+        }
+      })
+    })
+  }
+
+  test('cancelling the bridge on the edit screen keeps the line as it was and saves nothing', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    const stamp = Date.now()
+    const fish = `Probe Hamachi ${stamp}`
+    const madeFish = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name: fish, unit: 'ea', costPerUnit: 9 },
+    })
+    const fishId = ((await madeFish.json()) as { id: string }).id
+    const eggs = (await apiGet<{ id: string; name: string }[]>(page, '/api/ingredients')).find(
+      (i) => i.name === 'Eggs'
+    )!
+    const madeRecipe = await page.request.post(apiUrl('/api/recipes'), {
+      data: {
+        name: `Probe Hamachi Plate ${stamp}`,
+        portions: 1,
+        ingredients: [{ ingredientId: eggs.id, quantity: 1, unit: 'ea' }],
+      },
+    })
+    const recipeId = ((await madeRecipe.json()) as { id: string }).id
+    try {
+      await page.goto(`/recipes/${recipeId}`)
+      await settled(page)
+      await page.getByRole('button', { name: 'Edit Recipe' }).click()
+      const edit = dialog(page).filter({ hasText: 'Save Recipe' })
+      await edit.getByRole('button', { name: '+ Add ingredient' }).click()
+      await edit.getByLabel('Qty').last().fill('2')
+      await edit.getByLabel('Unit', { exact: true }).last().selectOption('cup')
+      await pickOption(edit.getByRole('combobox', { name: 'Ingredient' }).last(), fish)
+      await edit.getByRole('button', { name: 'Save Recipe' }).click()
+
+      const bridge = bridgeOf(page)
+      await expect(
+        bridge.getByRole('heading', { name: `How many each is one cup of ${fish}?` })
+      ).toBeVisible()
+      await bridge.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await expect(bridge).toHaveCount(0)
+      await expect(edit.getByLabel('Unit', { exact: true }).last()).toHaveValue('cup')
+      await expect(edit.getByRole('combobox', { name: 'Ingredient' }).last()).toHaveValue(fish)
+      const kept = await apiGet<{ ingredients: { name: string }[] }>(
+        page,
+        `/api/recipes/${recipeId}/detail`
+      )
+      expect(kept.ingredients.map((i) => i.name)).toEqual(['Eggs'])
+
+      await edit.getByRole('button', { name: 'Save Recipe' }).click()
+      await bridge.getByLabel('From unit').selectOption('ea')
+      await bridge.getByLabel('To unit').selectOption('ml')
+      await bridge.getByLabel('Factor').fill('250')
+      await bridge.getByRole('button', { name: 'Save and retry' }).click()
+      await expectToast(page, 'Recipe saved')
+      await expect(
+        page.locator('tbody tr').filter({ hasText: fish }).filter({ hasText: '2 cup' })
+      ).toHaveCount(1)
+    } finally {
+      await page.request.delete(apiUrl(`/api/recipes/${recipeId}`))
+      await page.request.delete(apiUrl(`/api/ingredients/${fishId}`))
+    }
+  })
+
+  test('an ingredient priced per each chosen first still offers cup under Needs a conversion, and the bridge opens on save', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    const stamp = Date.now()
+    const fish = `Probe Seriola ${stamp}`
+    const recipe = `Probe Seriola Tartare ${stamp}`
+    const made = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name: fish, unit: 'ea', costPerUnit: 12 },
+    })
+    expect(made.ok()).toBeTruthy()
+    const fishId = ((await made.json()) as { id: string }).id
+    try {
+      await page.goto('/recipes/new')
+      await settled(page)
+      await page.getByLabel('Recipe name').fill(recipe)
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), fish)
+      await page.getByLabel('Qty').fill('2')
+      const unit = page.getByLabel('Unit', { exact: true })
+      await expect(unit).toHaveValue('ea')
+      await expect(
+        unit.locator('optgroup[label="Needs a conversion"] > option[value="cup"]')
+      ).toHaveCount(1)
+      await expect(unit.locator(':scope > option[value="cup"]')).toHaveCount(0)
+      await page.screenshot({
+        path: test.info().outputPath('recipe-unit-needs-conversion.png'),
+        fullPage: true,
+        animations: 'disabled',
+      })
+      await unit.selectOption('cup')
+      await expect(unit).toHaveValue('cup')
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await page.getByRole('button', { name: 'Create Recipe' }).click()
+
+      const bridge = bridgeOf(page)
+      await expect(
+        bridge.getByRole('heading', { name: `How many each is one cup of ${fish}?` })
+      ).toBeVisible()
+      await bridge.getByLabel('From unit').selectOption('ea')
+      await bridge.getByLabel('To unit').selectOption('ml')
+      await bridge.getByLabel('Factor').fill('250')
+      await bridge.getByRole('button', { name: 'Save and retry' }).click()
+      await expectToast(page, 'Recipe created')
+      await expect(page).toHaveURL(/\/recipes\/(?!new$)[^/]+$/)
+      await settled(page)
+      await expect(page.locator('tbody tr').filter({ hasText: fish })).toContainText('2 cup')
+    } finally {
+      const rows = await apiGet<{ id: string; name: string }[]>(page, '/api/recipes')
+      for (const row of rows.filter((r) => r.name === recipe))
+        await page.request.delete(apiUrl(`/api/recipes/${row.id}`))
+      await page.request.delete(apiUrl(`/api/ingredients/${fishId}`))
+    }
+  })
+
+  test('a unit the ingredient already reaches stays among the reached units and saves with no bridge', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    const stamp = Date.now()
+    const fish = `Probe Hiramasa ${stamp}`
+    const recipe = `Probe Hiramasa Plate ${stamp}`
+    const made = await page.request.post(apiUrl('/api/ingredients'), {
+      data: { name: fish, unit: 'ea', costPerUnit: 12 },
+    })
+    expect(made.ok()).toBeTruthy()
+    const fishId = ((await made.json()) as { id: string }).id
+    try {
+      await page.goto('/recipes/new')
+      await settled(page)
+      await page.getByLabel('Recipe name').fill(recipe)
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), fish)
+      await page.getByLabel('Qty').fill('2')
+      const unit = page.getByLabel('Unit', { exact: true })
+      await expect(unit.locator(':scope > option[value="ea"]')).toHaveCount(1)
+      await expect(
+        unit.locator('optgroup[label="Needs a conversion"] > option[value="ea"]')
+      ).toHaveCount(0)
+      await unit.selectOption('ea')
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await page.getByRole('button', { name: 'Create Recipe' }).click()
+      await expectToast(page, 'Recipe created')
+      await expect(page).toHaveURL(/\/recipes\/(?!new$)[^/]+$/)
+      await expect(bridgeOf(page)).toHaveCount(0)
+    } finally {
+      const rows = await apiGet<{ id: string; name: string }[]>(page, '/api/recipes')
+      for (const row of rows.filter((r) => r.name === recipe))
+        await page.request.delete(apiUrl(`/api/recipes/${row.id}`))
+      await page.request.delete(apiUrl(`/api/ingredients/${fishId}`))
+    }
+  })
+})
+
+test.describe('The new recipe wizard keeps what was typed', () => {
+  const leavePrompt = (page: Page) =>
+    dialog(page).filter({ hasText: 'Are you sure you want to leave this page?' })
+
+  test('a sidebar link asks first, Stay keeps the name and Leave leaves no draft', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByLabel('Recipe name').fill('Probe Half Written')
+    await page.getByRole('link', { name: 'Recipes', exact: true }).click()
+    await expect(leavePrompt(page)).toBeVisible()
+    await expect(leavePrompt(page)).toContainText(
+      "It looks like you're in the middle of writing something"
+    )
+    await expect(leavePrompt(page).getByRole('button', { name: 'Stay', exact: true })).toBeVisible()
+    await expect(
+      leavePrompt(page).getByRole('button', { name: 'Leave', exact: true })
+    ).toBeVisible()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await leavePrompt(page).getByRole('button', { name: 'Stay', exact: true }).click()
+    await expect(leavePrompt(page)).toHaveCount(0)
+    await expect(page.getByLabel('Recipe name')).toHaveValue('Probe Half Written')
+
+    await page.getByRole('link', { name: 'Recipes', exact: true }).click()
+    await leavePrompt(page).getByRole('button', { name: 'Leave', exact: true }).click()
+    await expect(page).toHaveURL(/\/recipes$/)
+    await page.goto('/recipes/new')
+    await settled(page)
+    await expect(page.getByLabel('Recipe name')).toHaveValue('')
+  })
+
+  test('Back asks first, Stay stays and Leave goes back', async ({ page }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes')
+    await settled(page)
+    await page.getByRole('link', { name: 'New Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await page.getByLabel('Recipe name').click()
+    await page.getByLabel('Recipe name').fill('Probe Back Press')
+    await page.waitForFunction(() => window.history.state?.['nexus.unsaved'] === true)
+    await page.goBack({ waitUntil: 'commit' })
+    await expect(leavePrompt(page)).toBeVisible()
+    await leavePrompt(page).getByRole('button', { name: 'Stay', exact: true }).click()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await expect(page.getByLabel('Recipe name')).toHaveValue('Probe Back Press')
+
+    await page.goBack({ waitUntil: 'commit' })
+    await leavePrompt(page).getByRole('button', { name: 'Leave', exact: true }).click()
+    await expect(page).toHaveURL(/\/recipes$/)
+  })
+
+  test('a second Back while the prompt is open keeps the wizard and asks once', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes')
+    await settled(page)
+    await page.getByRole('link', { name: 'New Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await page.getByLabel('Recipe name').click()
+    await page.getByLabel('Recipe name').fill('Probe Second Back')
+    await page.waitForFunction(() => window.history.state?.['nexus.unsaved'] === true)
+    await page.goBack({ waitUntil: 'commit' })
+    await expect(leavePrompt(page)).toBeVisible()
+    expect(new URL(page.url()).pathname).toBe('/recipes/new')
+    await page.goBack({ waitUntil: 'commit' })
+    expect(new URL(page.url()).pathname).toBe('/recipes/new')
+    await expect(leavePrompt(page)).toHaveCount(1)
+    await leavePrompt(page).getByRole('button', { name: 'Stay', exact: true }).click()
+    await expect(leavePrompt(page)).toHaveCount(0)
+    await expect(page.getByLabel('Recipe name')).toHaveValue('Probe Second Back')
+    await page.goBack({ waitUntil: 'commit' })
+    await leavePrompt(page).getByRole('button', { name: 'Leave', exact: true }).click()
+    await expect(page).toHaveURL(/\/recipes$/)
+  })
+
+  test('after a create, Back from the recipe goes back one page per press', async ({ page }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes')
+    await settled(page)
+    await page.getByRole('link', { name: 'New Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    const name = `Probe Back After Create ${Date.now()}`
+    await page.getByLabel('Recipe name').click()
+    await page.getByLabel('Recipe name').fill(name)
+    await page.waitForFunction(() => window.history.state?.['nexus.unsaved'] === true)
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), 'Eggs')
+    await page.getByLabel('Qty').fill('2')
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await page.getByRole('button', { name: 'Create Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/(?!new$)[^/]+$/)
+    const id = new URL(page.url()).pathname.split('/').pop()!
+    try {
+      await settled(page)
+      await page.goBack({ waitUntil: 'commit' })
+      await expect(page).toHaveURL(/\/recipes\/new$/)
+      await page.goBack({ waitUntil: 'commit' })
+      await expect(page).toHaveURL(/\/recipes$/)
+    } finally {
+      await page.request.delete(apiUrl(`/api/recipes/${id}`))
+    }
+  })
+
+  test('Leave from a sidebar link leaves no second wizard behind', async ({ page }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes')
+    await settled(page)
+    await page.getByRole('link', { name: 'New Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await page.getByLabel('Recipe name').click()
+    await page.getByLabel('Recipe name').fill('Probe Left By Link')
+    await page.waitForFunction(() => window.history.state?.['nexus.unsaved'] === true)
+    await page.getByRole('link', { name: 'Menus', exact: true }).click()
+    await leavePrompt(page).getByRole('button', { name: 'Leave', exact: true }).click()
+    await expect(page).toHaveURL(/\/menus$/)
+    await page.goBack({ waitUntil: 'commit' })
+    await expect(page).toHaveURL(/\/recipes\/new$/)
+    await expect(page.getByLabel('Recipe name')).toHaveValue('')
+    await page.goBack({ waitUntil: 'commit' })
+    await expect(page).toHaveURL(/\/recipes$/)
+  })
+
+  test('an untouched wizard and a created recipe leave without a prompt', async ({ page }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByRole('link', { name: 'Recipes', exact: true }).click()
+    await expect(page).toHaveURL(/\/recipes$/)
+    await expect(leavePrompt(page)).toHaveCount(0)
+
+    const name = `Probe Created Quietly ${Date.now()}`
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByLabel('Recipe name').fill(name)
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await pickOption(page.getByRole('combobox', { name: 'Ingredient' }), 'Eggs')
+    await page.getByLabel('Qty').fill('2')
+    await page.getByRole('button', { name: 'Continue' }).click()
+    await page.getByRole('button', { name: 'Create Recipe' }).click()
+    await expect(page).toHaveURL(/\/recipes\/(?!new$)[^/]+$/)
+    await expect(leavePrompt(page)).toHaveCount(0)
+    const made = (await apiGet<{ id: string; name: string }[]>(page, '/api/recipes')).find(
+      (r) => r.name === name
+    )
+    expect(made).toBeDefined()
+    await page.request.delete(apiUrl(`/api/recipes/${made!.id}`))
+  })
+
+  test('a reload or a closed tab with a dirty wizard raises the browser prompt', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByLabel('Recipe name').click()
+    await page.getByLabel('Recipe name').fill('Probe Unsaved Reload')
+    const asked = new Promise<string>((resolve) =>
+      page.once('dialog', async (shown) => {
+        resolve(shown.type())
+        await shown.dismiss()
+      })
+    )
+    await page.close({ runBeforeUnload: true })
+    expect(await asked).toBe('beforeunload')
+  })
+})
+
+for (const width of [1440, 390]) {
+  test.describe(`The new recipe wizard at ${width} px`, () => {
+    test.use({ viewport: { width, height: 900 } })
+
+    test('a navigation with a typed name asks to leave, and Stay keeps the name', async ({
+      page,
+    }) => {
+      await signInAs(page, 'manager')
+      await page.goto('/recipes/new')
+      await settled(page)
+      await page.getByLabel('Recipe name').fill('Probe Kept Name')
+      if (width < 1024) await page.getByRole('button', { name: 'Open menu' }).click()
+      await page.getByRole('link', { name: 'Recipes', exact: true }).click()
+      const asking = dialog(page).filter({ hasText: 'Are you sure you want to leave this page?' })
+      await expect(asking).toBeVisible()
+      await page.screenshot({
+        path: test.info().outputPath(`recipe-wizard-${width}-discard-asked.png`),
+        fullPage: true,
+        animations: 'disabled',
+      })
+      await expect(asking.getByRole('button', { name: 'Leave', exact: true })).toBeVisible()
+      await asking.getByRole('button', { name: 'Stay', exact: true }).click()
+      await expect(page.getByLabel('Recipe name')).toHaveValue('Probe Kept Name')
+      await page.screenshot({
+        path: test.info().outputPath(`recipe-wizard-${width}-name-kept.png`),
+        fullPage: true,
+        animations: 'disabled',
+      })
+    })
+  })
+}
+
+test.describe('A new ingredient starts from the recipe line', () => {
+  const newIngredient = (page: Page) =>
+    dialog(page).filter({
+      has: page.getByRole('heading', { name: 'New Ingredient', exact: true }),
+    })
+
+  const openLines = async (page: Page) => {
+    await signInAs(page, 'manager')
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByRole('button', { name: 'Continue' }).click()
+  }
+
+  test('the name typed in the line picker is the name it starts with', async ({ page }) => {
+    await openLines(page)
+    await page.getByRole('combobox', { name: 'Ingredient' }).fill('Cashew')
+    await page.getByRole('button', { name: '+ New ingredient' }).click()
+    await expect(newIngredient(page).getByLabel('Name')).toHaveValue('Cashew')
+  })
+
+  test('a line written in cups starts the ingredient in a unit of the same kind', async ({
+    page,
+  }) => {
+    await openLines(page)
+    await page.getByLabel('Unit', { exact: true }).selectOption('cup')
+    await page.getByRole('button', { name: '+ New ingredient' }).click()
+    await expect(newIngredient(page).getByLabel('Base unit')).toHaveValue('l')
+  })
+
+  test('a line with no unit leaves the base unit to be chosen', async ({ page }) => {
+    await openLines(page)
+    // the list turns into a field one can type in once the ingredients have loaded
+    await page.locator('input[role="combobox"]').first().waitFor()
+    await page.getByRole('combobox', { name: 'Ingredient' }).fill('Cashew')
+    await page.getByRole('button', { name: '+ New ingredient' }).click()
+    const form = newIngredient(page)
+    await expect(form.getByLabel('Base unit')).toHaveValue('')
+    await form.getByRole('button', { name: 'Add and use' }).click()
+    await expectToast(page, 'A name and a base unit are required')
+    await expect(form).toBeVisible()
+  })
+
+  test('the edit screen starts the ingredient from the searched name too', async ({ page }) => {
+    await signInAs(page, 'owner')
+    const recipes = await apiGet<{ id: string; name: string }[]>(page, '/api/recipes')
+    const marinara = recipes.find((r) => r.name === 'Marinara Sauce')!
+    await page.goto(`/recipes/${marinara.id}`)
+    await settled(page)
+    await page.getByRole('button', { name: 'Edit Recipe' }).click()
+    const edit = dialog(page).filter({ hasText: 'Save Recipe' })
+    await edit.getByRole('button', { name: '+ Add ingredient' }).click()
+    await edit.getByRole('combobox', { name: 'Ingredient' }).last().fill('Cashew')
+    await edit.getByRole('button', { name: '+ New ingredient' }).click()
+    await expect(newIngredient(page).getByLabel('Name')).toHaveValue('Cashew')
+    await newIngredient(page).getByRole('button', { name: 'Cancel', exact: true }).click()
+    await edit.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await leaveUnsaved(page)
+  })
+})
+
+for (const width of [1440, 390]) {
+  test.describe(`A new ingredient from a recipe line at ${width} px`, () => {
+    test.use({ viewport: { width, height: 900 } })
+
+    test('starts with the typed name and the unit the line is written in', async ({ page }) => {
+      await signInAs(page, 'manager')
+      await page.goto('/recipes/new')
+      await settled(page)
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await page.getByLabel('Unit', { exact: true }).selectOption('cup')
+      await page.getByRole('combobox', { name: 'Ingredient' }).fill('Cashew')
+      await page.getByRole('button', { name: '+ New ingredient' }).click()
+      const form = dialog(page).filter({
+        has: page.getByRole('heading', { name: 'New Ingredient', exact: true }),
+      })
+      await expect(form.getByLabel('Name')).toHaveValue('Cashew')
+      await expect(form.getByLabel('Base unit')).toHaveValue('l')
+      await page.screenshot({
+        path: test.info().outputPath(`recipe-new-ingredient-${width}-from-line.png`),
+        fullPage: true,
+        animations: 'disabled',
+      })
+    })
+  })
+}

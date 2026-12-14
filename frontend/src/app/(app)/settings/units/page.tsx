@@ -3,9 +3,11 @@
 import { RequireRole } from '@/components/layout/RequireRole'
 import { useState } from 'react'
 import {
+  Badge,
   Button,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   SelectField,
@@ -17,12 +19,14 @@ import {
   TR,
   TextField,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { unitConversionsService, type UnitConversion } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
-import { ingredientChoices, keepingCurrent } from '@/lib/utils/options'
+import { ingredientChoices, keepingCurrent, unitLabel } from '@/lib/utils/options'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 import { useUnits } from '@/lib/api/useUnits'
@@ -30,7 +34,13 @@ import { useUnits } from '@/lib/api/useUnits'
 const EMPTY = { ingredientId: '', fromUnit: '', toUnit: '', factor: '' }
 
 function UnitsPage() {
-  const { data: conversions = [], isLoading } = useQuery(queries.unitConversions())
+  const {
+    data: conversions = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.unitConversions())
   const { data: ingredients = [] } = useQuery(queries.ingredients())
   const invalidate = useInvalidate()
   const { can } = useCurrentUser()
@@ -38,18 +48,33 @@ function UnitsPage() {
 
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const units = useUnits()
   const unitChoices = (current: string) => {
     const options = [
       { value: '', label: 'Choose a unit' },
-      ...units.map((u) => ({ value: u.value, label: `${u.label} (${u.value})` })),
+      ...units.map((u) => ({ value: u.value, label: unitLabel(u) })),
     ]
     return !current || options.some((o) => o.value === current)
       ? options
       : [...options, { value: current, label: `${current} (recorded before the list)` }]
   }
+  const weightAndVolume = (from: string, to: string) => {
+    const measures = new Set([from, to].map((v) => units.find((u) => u.value === v)?.dimension))
+    return measures.has('mass') && measures.has('volume')
+  }
+  const appliesTo = (c: UnitConversion) => {
+    if (c.recipe) return `${c.ingredient || 'Every ingredient'} in ${c.recipe}`
+    if (c.ingredient) return c.ingredient
+    if (weightAndVolume(c.fromUnit, c.toUnit))
+      return <Badge tone="warning">Applies to every ingredient, name one</Badge>
+    return 'Every ingredient'
+  }
   const [pendingRemove, setPendingRemove] = useState<UnitConversion | null>(null)
   const [editing, setEditing] = useState<UnitConversion | null>(null)
+  const chosen = form.fromUnit !== '' && form.toUnit !== ''
+  const weighed = !editing?.recipe && chosen && weightAndVolume(form.fromUnit, form.toUnit)
+  const offersEvery = !!editing?.recipe || (chosen && !weighed)
 
   function startCreate() {
     setEditing(null)
@@ -127,7 +152,11 @@ function UnitsPage() {
 
       {isLoading && <p className="text-sm text-text-muted">Loading…</p>}
 
-      {!isLoading && conversions.length === 0 && (
+      {isLoadingError && (
+        <QueryError title="The conversions could not be loaded." error={error} onRetry={refetch} />
+      )}
+
+      {!isLoading && !isLoadingError && conversions.length === 0 && (
         <EmptyState
           title="No conversions recorded"
           hint="Add one when a recipe measures an ingredient in a unit its price does not use: eggs by the piece, flour by the litre."
@@ -151,11 +180,7 @@ function UnitsPage() {
           <TBody>
             {conversions.map((c) => (
               <TR key={c.id}>
-                <TD>
-                  {c.recipe
-                    ? `${c.ingredient || 'Every ingredient'} in ${c.recipe}`
-                    : c.ingredient || 'Every ingredient'}
-                </TD>
+                <TD>{appliesTo(c)}</TD>
                 <TD>{c.fromUnit}</TD>
                 <TD>{c.toUnit}</TD>
                 <TD>{c.factor}</TD>
@@ -180,21 +205,28 @@ function UnitsPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={editing ? 'Edit Conversion' : 'Add Conversion'}
       >
         <div className="grid gap-4">
           <SelectField
             label="Ingredient"
+            required={weighed}
             help={
               editing?.recipe
                 ? `Applies inside ${editing.recipe} only; leave empty for every ingredient there`
-                : 'Leave empty to apply the rule across the organization'
+                : offersEvery
+                  ? 'Every ingredient applies the rule across the organization'
+                  : 'A rule between a weight and a volume is for one ingredient'
             }
             searchable
             value={form.ingredientId}
             onChange={(e) => setForm({ ...form, ingredientId: e.target.value })}
             options={keepingCurrent(
-              [{ value: '', label: 'Every ingredient' }, ...ingredientChoices(ingredients)],
+              [
+                { value: '', label: offersEvery ? 'Every ingredient' : 'Choose an ingredient' },
+                ...ingredientChoices(ingredients),
+              ],
               editing?.ingredientId,
               editing?.ingredient
             )}
@@ -221,9 +253,7 @@ function UnitsPage() {
             onChange={(e) => setForm({ ...form, factor: e.target.value })}
           />
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button variant="primary" onClick={submit} disabled={save.isPending}>
               {save.isPending ? 'Saving…' : 'Save'}
             </Button>

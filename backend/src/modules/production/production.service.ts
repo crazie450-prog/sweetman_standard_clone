@@ -5,7 +5,7 @@ import { money, num } from '../../common/utils/decimal'
 import { assertBuiltHere, componentMeasure } from '../../rules/recipes'
 import { recordedAt, statedPeriod } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
-import { conversionRules } from '../../costing/costing.service'
+import { conversionRules, costsHereWith } from '../../costing/costing.service'
 import { componentShare } from '../../costing/costing.core'
 import { CreateProductionDto } from './dto/production.dto'
 import { pageOf, pageWindow } from '../../common/dto/pagination.dto'
@@ -83,7 +83,10 @@ export class ProductionService {
     if (!recipe)
       throw new BadRequestException({ code: 'UNKNOWN_RECIPE', message: 'Unknown recipeId' })
     assertBuiltHere('a batch', locationId, [recipe])
-    const cost = money(num(recipe.totalCost) * (await this.shareOf(recipe, dto.quantity, dto.unit)))
+    const costHere = await costsHereWith(this.prisma.client)
+    const cost = money(
+      costHere(recipe.id, recipe.totalCost) * (await this.shareOf(recipe, dto.quantity, dto.unit)),
+    )
     const madeBy =
       dto.madeBy?.trim() ||
       (

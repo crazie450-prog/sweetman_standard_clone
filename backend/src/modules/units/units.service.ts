@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
 import { notFoundOr } from '../../common/utils/missing'
 import { lockKey, serialized, type Serial } from '../../common/utils/serialize'
@@ -9,12 +14,19 @@ import { CostingService } from '../../costing/costing.service'
 import {
   bridgedConversion,
   dimensionOf,
+  isBuiltInUnit,
   normalizeUnit,
+  unitCatalogue,
   type IngredientConversion,
 } from '../../costing/units'
 import { isPortionUnit } from '../../rules/recipes'
 import { unitRulesLock } from '../../rules/names'
-import { CreateUnitConversionDto, UpdateUnitConversionDto } from './dto/units.dto'
+import { holdOwnUnits, ownUnitCode, ownUnitLabel, ownUnitLock, ownUnits } from '../../rules/units'
+import {
+  CreateMeasurementUnitDto,
+  CreateUnitConversionDto,
+  UpdateUnitConversionDto,
+} from './dto/units.dto'
 
 /* ===== Service ===== */
 
@@ -70,9 +82,128 @@ export class UnitsService {
     return ruleContract(row)
   }
 
+  async catalogue() {
+    const own = await this.prisma.client.measurementUnit.findMany({
+      orderBy: { label: 'asc' },
+      select: { id: true, code: true, label: true },
+    })
+    return unitCatalogue(own)
+  }
+
+  async createUnit(dto: CreateMeasurementUnitDto) {
+    const ctx = requireTenant()
+    const label = ownUnitLabel(dto.name)
+    const code = ownUnitCode(label)
+    if (isBuiltInUnit(code)) {
+      throw new ConflictException({
+        code: 'UNIT_ALREADY_KNOWN',
+        message:
+          dimensionOf(code) === null
+            ? `${label} names a kind of measure; choose another name for the unit`
+            : `${label} is already in the catalogue as ${normalizeUnit(code)}`,
+      })
+    }
+    const created = await serialized(
+      this.prisma.client,
+      ownUnitLock(ctx.organizationId, code),
+      async (tx) => {
+        const taken = await tx.measurementUnit.findFirst({ where: { code }, select: { id: true } })
+        if (taken) {
+          throw new ConflictException({
+            code: 'UNIT_ALREADY_RECORDED',
+            message: `${label} is already one of this organization's units`,
+          })
+        }
+        return tx.measurementUnit.create({
+          data: { organizationId: ctx.organizationId, code, label },
+          select: { id: true, code: true, label: true },
+        })
+      },
+    )
+    return unitCatalogue([created]).at(-1)
+  }
+
+  async removeUnit(id: string) {
+    const ctx = requireTenant()
+    await serialized(this.prisma.client, unitRulesLock(ctx.organizationId), async (tx) => {
+      const [row] = await tx.$queryRaw<{ code: string; label: string }[]>`
+        SELECT "code", "label" FROM "MeasurementUnit"
+        WHERE "id" = ${id} AND "organizationId" = ${ctx.organizationId}
+        FOR UPDATE`
+      if (!row) throw new NotFoundException({ code: 'UNIT_NOT_FOUND', message: 'Unit not found' })
+      const spelled = await acrossLocations(() =>
+        Promise.all([
+          tx.recipeIngredient.findMany({
+            where: { recipe: { organizationId: ctx.organizationId } },
+            select: { unit: true },
+            distinct: ['unit'],
+          }),
+          tx.recipeComponent.findMany({
+            where: { parent: { organizationId: ctx.organizationId } },
+            select: { unit: true },
+            distinct: ['unit'],
+          }),
+          tx.recipe.findMany({
+            where: { yieldUnit: { not: null } },
+            select: { yieldUnit: true },
+            distinct: ['yieldUnit'],
+          }),
+        ]),
+      )
+      const written = {
+        in: [
+          ...new Set(
+            spelled
+              .flat()
+              .map((r) => ('unit' in r ? r.unit : (r.yieldUnit ?? '')))
+              .filter((unit) => normalizeUnit(ownUnitLabel(unit)) === row.code),
+          ),
+        ],
+      }
+      const [rules, lines, shares, yields] = await Promise.all([
+        tx.unitConversion.findMany({
+          where: { OR: [{ fromUnit: row.code }, { toUnit: row.code }] },
+          select: { ingredient: { select: { name: true } }, recipe: { select: { name: true } } },
+        }),
+        acrossLocations(() =>
+          tx.recipeIngredient.findMany({
+            where: { unit: written, recipe: { organizationId: ctx.organizationId } },
+            select: { recipe: { select: { name: true } } },
+          }),
+        ),
+        acrossLocations(() =>
+          tx.recipeComponent.findMany({
+            where: { unit: written, parent: { organizationId: ctx.organizationId } },
+            select: { parent: { select: { name: true } } },
+          }),
+        ),
+        acrossLocations(() =>
+          tx.recipe.findMany({ where: { yieldUnit: written }, select: { name: true } }),
+        ),
+      ])
+      const users = [
+        ...new Set([
+          ...rules.map((r) => r.ingredient?.name ?? r.recipe?.name ?? 'every ingredient'),
+          ...lines.map((l) => l.recipe.name),
+          ...shares.map((c) => c.parent.name),
+          ...yields.map((r) => r.name),
+        ]),
+      ].sort()
+      if (users.length) {
+        throw new BadRequestException({
+          code: 'UNIT_IN_USE',
+          message: `${row.label} is used by ${users.join(', ')}; change or remove those conversions and lines first`,
+        })
+      }
+      await tx.measurementUnit.delete({ where: { id } })
+    })
+    return { ok: true }
+  }
+
   async create(dto: CreateUnitConversionDto) {
     const ctx = requireTenant()
-    const { fromUnit, toUnit } = this.assertUsable(dto.fromUnit, dto.toUnit)
+    const own = await ownUnits(this.prisma.client, ctx.organizationId)
+    const { fromUnit, toUnit } = this.assertUsable(dto.fromUnit, dto.toUnit, own)
     await assertReferencesOwned(this.prisma.client, {
       ingredientId: dto.ingredientId,
       recipeId: dto.recipeId,
@@ -80,36 +211,45 @@ export class UnitsService {
     const scope = { ingredientId: dto.ingredientId ?? null, recipeId: dto.recipeId ?? null }
     const created = await serialized(
       this.prisma.client,
-      lockKey(
-        'unit-conversion',
-        ctx.organizationId,
-        scope.recipeId ?? '',
-        scope.ingredientId ?? '',
-        ...[fromUnit, toUnit].sort(),
-      ),
-      async (tx) => {
-        await this.assertUnclaimed(scope, fromUnit, toUnit, undefined, tx)
-        return tx.unitConversion
-          .create({
-            data: {
-              organizationId: ctx.organizationId,
-              ...scope,
-              fromUnit,
-              toUnit,
-              factor: dto.factor,
-            },
-          })
-          .catch(() => {
-            throw new BadRequestException({
-              code: 'CONVERSION_ALREADY_RECORDED',
-              message: 'That conversion is already recorded',
-            })
-          })
-      },
+      this.ruleLock(ctx.organizationId, scope, fromUnit, toUnit),
+      (tx) => this.record(tx, ctx.organizationId, scope, fromUnit, toUnit, dto.factor),
     )
 
     await this.costing.recalcOrganization(ctx.organizationId)
     return this.readOne(created.id)
+  }
+
+  ruleLock(organizationId: string, scope: Scope, from: string, to: string) {
+    const units = [normalizeUnit(from), normalizeUnit(to)].sort()
+    return lockKey(
+      'unit-conversion',
+      organizationId,
+      scope.recipeId ?? '',
+      scope.ingredientId ?? '',
+      ...(units.some((unit) => dimensionOf(unit) === null) ? ['own'] : units),
+    )
+  }
+
+  async record(
+    tx: Serial,
+    organizationId: string,
+    scope: Scope,
+    from: string,
+    to: string,
+    factor: number,
+  ) {
+    const own = await holdOwnUnits(tx, organizationId, [from, to])
+    const { fromUnit, toUnit } = this.assertUsable(from, to, own)
+    this.assertNamesIngredient(scope, fromUnit, toUnit)
+    await this.assertUnclaimed(scope, fromUnit, toUnit, undefined, tx)
+    return tx.unitConversion
+      .create({ data: { organizationId, ...scope, fromUnit, toUnit, factor } })
+      .catch(() => {
+        throw new BadRequestException({
+          code: 'CONVERSION_ALREADY_RECORDED',
+          message: 'That conversion is already recorded',
+        })
+      })
   }
 
   async update(id: string, dto: UpdateUnitConversionDto) {
@@ -117,52 +257,62 @@ export class UnitsService {
     const current = await this.prisma.client.unitConversion.findUnique({ where: { id } })
     if (!current)
       throw new NotFoundException({ code: 'CONVERSION_NOT_FOUND', message: 'Conversion not found' })
-
-    const { fromUnit, toUnit } = this.assertUsable(
+    const given = [dto.fromUnit, dto.toUnit].filter((unit): unit is string => unit !== undefined)
+    this.assertUsable(
       dto.fromUnit ?? current.fromUnit,
       dto.toUnit ?? current.toUnit,
-      [dto.fromUnit, dto.toUnit].filter((unit): unit is string => unit !== undefined),
+      await ownUnits(this.prisma.client, ctx.organizationId),
+      given,
     )
     await assertReferencesOwned(this.prisma.client, {
       ingredientId: dto.ingredientId,
       recipeId: dto.recipeId,
     })
-    const scope = {
-      ingredientId:
-        dto.ingredientId === undefined ? current.ingredientId : (dto.ingredientId ?? null),
-      recipeId: dto.recipeId === undefined ? current.recipeId : (dto.recipeId ?? null),
-    }
+    const scopeOf = (row: Scope) => ({
+      ingredientId: dto.ingredientId === undefined ? row.ingredientId : (dto.ingredientId ?? null),
+      recipeId: dto.recipeId === undefined ? row.recipeId : (dto.recipeId ?? null),
+    })
 
-    await serialized(
-      this.prisma.client,
-      [
-        lockKey(
-          'unit-conversion',
-          ctx.organizationId,
-          scope.recipeId ?? '',
-          scope.ingredientId ?? '',
-          ...[fromUnit, toUnit].sort(),
-        ),
-        unitRulesLock(ctx.organizationId),
-      ],
-      async (tx) => {
-        await this.assertLinesStillReached(
-          id,
-          { ...scope, fromUnit, toUnit, factor: dto.factor ?? num(current.factor) },
-          tx,
-        )
-        await this.assertUnclaimed(scope, fromUnit, toUnit, id, tx)
-        await tx.unitConversion.update({
-          where: { id },
-          data: {
-            ...scope,
-            fromUnit,
-            toUnit,
-            ...(dto.factor === undefined ? {} : { factor: dto.factor }),
-          },
+    const keys = [
+      this.ruleLock(
+        ctx.organizationId,
+        scopeOf(current),
+        dto.fromUnit ?? current.fromUnit,
+        dto.toUnit ?? current.toUnit,
+      ),
+      unitRulesLock(ctx.organizationId),
+    ]
+    await serialized(this.prisma.client, keys, async (tx) => {
+      const now = await tx.unitConversion.findUnique({ where: { id } })
+      if (!now)
+        throw new NotFoundException({
+          code: 'CONVERSION_NOT_FOUND',
+          message: 'Conversion not found',
         })
-      },
-    )
+      const { fromUnit, toUnit } = this.assertUsable(
+        dto.fromUnit ?? now.fromUnit,
+        dto.toUnit ?? now.toUnit,
+        await holdOwnUnits(tx, ctx.organizationId, given),
+        given,
+      )
+      const scope = scopeOf(now)
+      this.assertNamesIngredient(scope, fromUnit, toUnit)
+      await this.assertLinesStillReached(
+        id,
+        { ...scope, fromUnit, toUnit, factor: dto.factor ?? num(now.factor) },
+        tx,
+      )
+      await this.assertUnclaimed(scope, fromUnit, toUnit, id, tx)
+      await tx.unitConversion.update({
+        where: { id },
+        data: {
+          ...scope,
+          fromUnit,
+          toUnit,
+          ...(dto.factor === undefined ? {} : { factor: dto.factor }),
+        },
+      })
+    })
     await this.costing.recalcOrganization(ctx.organizationId)
     return this.readOne(id)
   }
@@ -297,6 +447,7 @@ export class UnitsService {
     exceptId: string | undefined,
     db: Pick<Serial, 'unitConversion'>,
   ) {
+    const besidesThis = exceptId === undefined ? {} : { NOT: { id: exceptId } }
     const clash = await db.unitConversion.findFirst({
       where: {
         ...scope,
@@ -304,22 +455,60 @@ export class UnitsService {
           { fromUnit, toUnit },
           { fromUnit: toUnit, toUnit: fromUnit },
         ],
-        ...(exceptId === undefined ? {} : { NOT: { id: exceptId } }),
+        ...besidesThis,
       },
       select: { id: true },
     })
+    const own = [fromUnit, toUnit].filter((unit) => dimensionOf(unit) === null)
+    const valued =
+      own.length > 0 &&
+      (await db.unitConversion.findFirst({
+        where: {
+          ...scope,
+          OR: [{ fromUnit: { in: own } }, { toUnit: { in: own } }],
+          ...besidesThis,
+        },
+        select: { fromUnit: true, toUnit: true },
+      }))
     if (clash) {
       throw new BadRequestException({
         code: 'CONVERSION_ALREADY_RECORDED',
         message: 'That conversion is already recorded',
       })
     }
+    if (valued) {
+      const unit = own.find((u) => u === valued.fromUnit || u === valued.toUnit) ?? own[0]
+      throw new BadRequestException({
+        code: 'CONVERSION_ALREADY_RECORDED',
+        message: `One ${unit} already has a value here (${valued.fromUnit} to ${valued.toUnit}); change that conversion instead of adding another`,
+      })
+    }
   }
 
-  private assertUsable(from: string, to: string, chosen: string[] = [from, to]) {
+  private assertNamesIngredient(scope: Scope, fromUnit: string, toUnit: string) {
+    const measures = new Set([dimensionOf(fromUnit), dimensionOf(toUnit)])
+    if (
+      scope.ingredientId === null &&
+      scope.recipeId === null &&
+      measures.has('mass') &&
+      measures.has('volume')
+    ) {
+      throw new BadRequestException({
+        code: 'CONVERSION_NEEDS_INGREDIENT',
+        message: `A conversion between ${fromUnit} and ${toUnit} differs from one ingredient to the next; choose the ingredient it is for`,
+      })
+    }
+  }
+
+  private assertUsable(
+    from: string,
+    to: string,
+    own: ReadonlySet<string>,
+    chosen: string[] = [from, to],
+  ) {
     const fromUnit = normalizeUnit(from)
     const toUnit = normalizeUnit(to)
-    const unknown = chosen.map(normalizeUnit).filter((unit) => dimensionOf(unit) === null)
+    const unknown = chosen.map(normalizeUnit).filter((unit) => dimensionOf(unit, own) === null)
     if (unknown.length > 0) {
       throw new BadRequestException({
         code: 'UNIT_NOT_IN_CATALOGUE',
@@ -332,7 +521,10 @@ export class UnitsService {
         message: 'A conversion needs two different units',
       })
     }
-    if (dimensionOf(fromUnit) !== null && dimensionOf(fromUnit) === dimensionOf(toUnit)) {
+    if (
+      dimensionOf(fromUnit, own) !== null &&
+      dimensionOf(fromUnit, own) === dimensionOf(toUnit, own)
+    ) {
       throw new BadRequestException({
         code: 'CONVERSION_NOT_NEEDED',
         message: `${fromUnit} and ${toUnit} already convert into one another without a rule`,

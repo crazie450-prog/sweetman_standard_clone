@@ -212,7 +212,7 @@ describe('what a model answers', () => {
     expect(read.items.map((line) => line.quantityText)).toEqual(['2 or 4', 'x'.repeat(40)])
   })
 
-  it('keeps a line the paper gives no amount, with its phrase as the unit and no quantity', () => {
+  it('keeps a line the paper gives no amount, with its phrase as the unit, marked as printed without one', () => {
     const read = readExtracted(
       {
         ...recipe,
@@ -231,10 +231,31 @@ describe('what a model answers', () => {
       'recipe',
     ) as RecipePayload
     expect(read.items).toEqual([
-      { rawName: 'Burrata', quantity: 0, unit: 'to taste' },
-      { rawName: 'Papaya', quantity: 0, unit: '' },
-      { rawName: 'Bay Leaves', quantity: 0, unit: '' },
-      { rawName: 'Flour', quantity: 2, unit: 'cup' },
+      { rawName: 'Burrata', quantity: 0, unit: 'to taste', amountMissing: true },
+      { rawName: 'Papaya', quantity: 0, unit: '', amountMissing: true },
+      { rawName: 'Bay Leaves', quantity: 0, unit: '', amountMissing: true },
+      { rawName: 'Flour, sifted', quantity: 2, unit: 'cup' },
+    ])
+  })
+
+  it('puts back the preparation the paper writes beside a measured line, once and within the name length', () => {
+    const read = readExtracted(
+      {
+        ...recipe,
+        items: [
+          { rawName: 'unsalted butter', quantity: 170, unit: 'g', note: 'softened' },
+          { rawName: 'Parmigiano, grated', quantity: 40, unit: 'g', note: 'grated' },
+          { rawName: 'x'.repeat(195), quantity: 1, unit: 'g', note: 'chopped' },
+          { rawName: 'Shallot', quantity: 1, unit: '', note: '  ' },
+        ],
+      },
+      'recipe',
+    ) as RecipePayload
+    expect(read.items.map((line) => line.rawName)).toEqual([
+      'unsalted butter, softened',
+      'Parmigiano, grated',
+      'x'.repeat(195),
+      'Shallot',
     ])
   })
 
@@ -301,6 +322,27 @@ describe('what a model answers', () => {
     })
   })
 
+  it('reads a line for frying with no amount as a note, whatever unit the model gave it', () => {
+    const read = readExtracted(
+      {
+        ...recipe,
+        items: [
+          { rawName: 'Cashew oil', quantity: null, unit: 'cup', note: 'for frying' },
+          { rawName: 'Cashew oil, for frying', quantity: 0, unit: 'cup' },
+          { rawName: 'Peanut oil, for frying', quantity: null, unit: 'cup' },
+          { rawName: 'Flour, for dusting', quantity: 2, unit: 'cup' },
+        ],
+      },
+      'recipe',
+    ) as RecipePayload
+    expect(read.items).toEqual([
+      { rawName: 'Cashew oil', quantity: 0, unit: 'for frying', amountMissing: true },
+      { rawName: 'Cashew oil, for frying', quantity: 0, unit: '', amountMissing: true },
+      { rawName: 'Peanut oil, for frying', quantity: 0, unit: '', amountMissing: true },
+      { rawName: 'Flour, for dusting', quantity: 2, unit: 'cup' },
+    ])
+  })
+
   it('still refuses what a person would have to correct, and a reviewer is held to the same fields', () => {
     expect(() =>
       readExtracted(
@@ -354,6 +396,37 @@ describe('units a document writes', () => {
       yieldUnit: 'cup',
       items: [{ unit: 'cup' }, { unit: 'lb' }, { unit: 'to fry' }, { unit: '' }],
     })
+  })
+
+  it('read the bare c of a recipe and its yield as a cup', () => {
+    const read = withUnitCodes({
+      kind: 'recipe',
+      name: 'Pancakes',
+      yieldUnit: 'C',
+      items: [
+        { rawName: 'Flour', quantity: 1, unit: 'c' },
+        { rawName: 'Milk', quantity: 2, unit: 'C' },
+      ],
+    } as never)
+    expect(read).toMatchObject({ yieldUnit: 'cup', items: [{ unit: 'cup' }, { unit: 'cup' }] })
+  })
+
+  it('read an invoice unit through the invoice table first, and leave a bare c unknown', () => {
+    const units = ['CS', 'ct', 'BX', 'pk', 'c', 'KG', 'cases', 'each']
+    const read = withUnitCodes({
+      kind: 'invoice',
+      items: units.map((unit) => ({ rawName: unit, quantity: 1, unit, unitPrice: 1 })),
+    })
+    expect(read.kind === 'invoice' && read.items.map((line) => line.unit)).toEqual([
+      'case',
+      'count',
+      'box',
+      'pack',
+      'c',
+      'kg',
+      'case',
+      'ea',
+    ])
   })
 })
 
@@ -418,7 +491,7 @@ describe('a recipe that uses another recipe of the same file', () => {
     ])
   })
 
-  it('gives a component the dish never names a line of one portion, so the link is there to correct', () => {
+  it('gives a component the dish never names one line flagged as having no printed amount, so the link is there to correct', () => {
     const [dish] = nestSubRecipes([
       recipe('Dish', [['Rice', 100, 'g']], {
         subRecipes: [{ name: 'Glaze', items: [{ rawName: 'Sugar', quantity: 5, unit: 'g' }] }],
@@ -426,7 +499,167 @@ describe('a recipe that uses another recipe of the same file', () => {
     ])
     expect(dish.items).toEqual([
       { rawName: 'Rice', quantity: 100, unit: 'g' },
-      { rawName: 'Glaze', quantity: 1, unit: 'portion' },
+      { rawName: 'Glaze', quantity: 1, unit: 'portion', amountMissing: true },
     ])
+  })
+
+  it('adds no line and no flag for a component a line of the dish names', () => {
+    const [dish] = nestSubRecipes([
+      recipe(
+        'Dish',
+        [
+          ['Rice', 100, 'g'],
+          ['Glaze', 2, 'tbsp'],
+        ],
+        {
+          subRecipes: [{ name: 'Glaze', items: [{ rawName: 'Sugar', quantity: 5, unit: 'g' }] }],
+        },
+      ),
+    ])
+    expect(dish.items).toEqual([
+      { rawName: 'Rice', quantity: 100, unit: 'g' },
+      { rawName: 'Glaze', quantity: 2, unit: 'tbsp' },
+    ])
+  })
+})
+
+describe('a recipe line whose amount the paper never printed', () => {
+  const read = (amountMissing: unknown) =>
+    readPayload({
+      kind: 'recipe',
+      name: 'Dish',
+      items: [
+        { rawName: 'Glaze', quantity: 1, unit: 'portion', amountMissing },
+        { rawName: 'Rice', quantity: 100, unit: 'g' },
+      ],
+    })
+
+  it('keeps its flag through a reviewed payload, leaves a line without one as it was, and reads nothing but a boolean', () => {
+    expect(read(true)).toMatchObject({ items: [{ amountMissing: true }, { rawName: 'Rice' }] })
+    expect((read(true) as RecipePayload).items[1]).not.toHaveProperty('amountMissing')
+    expect(() => read('yes')).toThrow('items[0].amountMissing must be a boolean')
+  })
+})
+
+describe('an invoice line priced from what the paper states', () => {
+  it('may state only a total, with no unit price', () => {
+    const read = readPayload({
+      kind: 'invoice',
+      items: [{ rawName: 'Lemons', quantity: 2, unit: 'ea', lineTotal: 1.6 }],
+    })
+    expect(read.kind === 'invoice' && read.items[0]).toEqual({
+      rawName: 'Lemons',
+      quantity: 2,
+      unit: 'ea',
+      lineTotal: 1.6,
+    })
+  })
+
+  it('keeps the unit a price was stated in, within the unit length', () => {
+    const read = readPayload({
+      kind: 'invoice',
+      items: [{ rawName: 'Beef', quantity: 1, unit: 'case', priceUnit: 'lb' }],
+    })
+    expect(read.kind === 'invoice' && read.items[0].priceUnit).toBe('lb')
+    expect(() =>
+      readPayload({
+        kind: 'invoice',
+        items: [{ rawName: 'Beef', quantity: 1, unit: 'case', priceUnit: 'x'.repeat(21) }],
+      }),
+    ).toThrow('items[0].priceUnit must be at most 20 characters')
+  })
+})
+
+describe('the totals an invoice prints', () => {
+  it('are money, may be left out or empty, and keep the money ceiling', () => {
+    const read = readPayload({
+      kind: 'invoice',
+      subtotal: 30,
+      total: 33.5,
+      items: [{ rawName: 'Butter', quantity: 1, unit: 'kg', unitPrice: 2 }],
+    })
+    expect(read).toMatchObject({ subtotal: 30, total: 33.5 })
+    expect(readPayload({ kind: 'invoice', subtotal: null, total: null, items: [] })).toMatchObject({
+      subtotal: null,
+      total: null,
+    })
+    expect(readPayload({ kind: 'invoice', items: [] })).not.toHaveProperty('total')
+    for (const key of ['subtotal', 'total']) {
+      expect(() => readPayload({ kind: 'invoice', [key]: 1e10, items: [] })).toThrow(
+        `${key} must not be greater than 9999999999.99`,
+      )
+    }
+  })
+})
+
+describe('the kind of an invoice line', () => {
+  it('is product, charge or credit, may be left out, and nothing else is read', () => {
+    for (const kind of ['product', 'charge', 'credit']) {
+      const read = readPayload({ kind: 'invoice', items: [{ ...line, kind }] })
+      expect(read.kind === 'invoice' && read.items[0].kind).toBe(kind)
+    }
+    const plain = readPayload({ kind: 'invoice', items: [line] })
+    expect(plain.kind === 'invoice' && plain.items[0]).not.toHaveProperty('kind')
+    expect(() => readPayload({ kind: 'invoice', items: [{ ...line, kind: 'fee' }] })).toThrow(
+      'items[0].kind must be one of product, charge, credit',
+    )
+  })
+})
+
+describe('a count word the model left in the name', () => {
+  it('becomes the unit of a line that states none, and stays in a name that has its unit', () => {
+    const read = withUnitCodes({
+      kind: 'recipe',
+      name: 'Ponzu',
+      items: [
+        { rawName: 'piece kombu', quantity: 1, unit: '' },
+        { rawName: 'pieces of ginger', quantity: 2, unit: '' },
+        { rawName: 'piece kombu', quantity: 1, unit: 'g' },
+        { rawName: 'pieces', quantity: 1, unit: '' },
+        { rawName: 'Piecemeal crumbs', quantity: 1, unit: '' },
+      ],
+    }) as RecipePayload
+    expect(read.items).toEqual([
+      { rawName: 'kombu', quantity: 1, unit: 'ea' },
+      { rawName: 'ginger', quantity: 2, unit: 'ea' },
+      { rawName: 'piece kombu', quantity: 1, unit: 'g' },
+      { rawName: 'pieces', quantity: 1, unit: '' },
+      { rawName: 'Piecemeal crumbs', quantity: 1, unit: '' },
+    ])
+  })
+})
+
+describe('a line the reading marks for review', () => {
+  const recipe = { kind: 'recipe', name: 'Aioli' }
+  it('keeps the reason on recipe and invoice lines, and a reviewer may send it back or leave it out', () => {
+    const read = readExtracted(
+      {
+        ...recipe,
+        items: [
+          {
+            rawName: 'Garlic',
+            quantity: 2,
+            unit: 'clove',
+            check: 'the printed line offers a choice',
+          },
+        ],
+      },
+      'recipe',
+    ) as RecipePayload
+    expect(read.items[0].check).toBe('the printed line offers a choice')
+    const invoice = readExtracted(
+      {
+        kind: 'invoice',
+        items: [{ rawName: 'Salmon', quantity: 22.5, unit: 'lb', check: 'x'.repeat(400) }],
+      },
+      'invoice',
+    )
+    expect(invoice.kind === 'invoice' && invoice.items[0].check).toBe('x'.repeat(200))
+    expect(
+      readPayload(
+        { ...recipe, items: [{ rawName: 'Garlic', quantity: 2, unit: 'clove' }] },
+        'recipe',
+      ),
+    ).toBeTruthy()
   })
 })

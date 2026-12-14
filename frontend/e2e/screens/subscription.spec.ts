@@ -1,5 +1,6 @@
-import { expect, test, type Page } from '@playwright/test'
-import { expectToast, settled, signIn, signInAs } from '../helpers'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
+import { dialog, expectToast, settled, signIn, signInAs } from '../helpers'
 
 const PLANS = [
   { id: 'free', name: 'Trial', description: 'Trial', monthlyPrice: 0, features: [] },
@@ -71,7 +72,12 @@ test.describe('Subscription with a real payment provider', () => {
     await expect(page.getByRole('button', { name: /^Upgrade to|^Downgrade to/ })).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Current Plan' })).toHaveCount(1)
 
+    await expect(page.getByText('/mo per location')).toHaveCount(3)
+
     await page.getByRole('button', { name: 'Switch to Professional' }).click()
+    await expect(dialog(page)).toContainText('$79 a month per location')
+    expect(asked).toEqual([])
+    await dialog(page).getByRole('button', { name: 'Switch plan' }).click()
     await expectToast(page, /changed on the current subscription/i)
     expect(asked).toEqual([{ planId: 'professional' }])
 
@@ -155,5 +161,16 @@ test.describe('The subscription link on Settings', () => {
     await page.goto('/settings')
     await settled(page)
     await expect(page.getByRole('link', { name: /Manage Subscription/ })).toBeVisible()
+  })
+
+  test('a subscription canceled for the end of the period says when it closes, not when it is paid', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await asStripe(page, { endsAt: inFuture }, 'starter', () => ({}))
+    await page.goto('/subscription')
+    await settled(page)
+    await expect(page.getByText(/stays open until .* will not renew/)).toBeVisible()
+    await expect(page.getByText(/Next payment/)).toHaveCount(0)
   })
 })

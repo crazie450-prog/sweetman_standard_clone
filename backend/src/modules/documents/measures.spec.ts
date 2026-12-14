@@ -1,4 +1,4 @@
-import { readMeasure } from './measures'
+import { plainAmount, readMeasure } from './measures'
 
 describe('a recipe line is measured the way a kitchen writes it', () => {
   it.each([
@@ -82,5 +82,76 @@ describe('a recipe line is measured the way a kitchen writes it', () => {
         note: null,
         unmeasured: false,
       })
+  })
+
+  it('reads a bare c as a cup, alone or before a word', () => {
+    expect(readMeasure({ rawName: 'Flour', quantity: 1, unit: 'c' })).toEqual({
+      line: { rawName: 'Flour', quantity: 1, unit: 'cup' },
+      note: null,
+      unmeasured: false,
+    })
+    expect(readMeasure({ rawName: 'Flour', quantity: 2, unit: 'C sifted' })).toEqual({
+      line: { rawName: 'Flour', quantity: 2, unit: 'cup' },
+      note: 'sifted',
+      unmeasured: false,
+    })
+  })
+
+  it('reads a line for frying with no amount as a note, and takes no unit from it', () => {
+    expect(readMeasure({ rawName: 'cashew oil, for frying', quantity: 0, unit: 'cup' })).toEqual({
+      line: { rawName: 'cashew oil, for frying', quantity: 0, unit: '' },
+      note: 'for frying',
+      unmeasured: true,
+    })
+  })
+
+  it('measures an amount word in the name as one once it is a unit of the organization', () => {
+    expect(
+      readMeasure(
+        { rawName: 'peanut oil, for frying', quantity: 0, unit: 'cup' },
+        new Set(['for frying']),
+      ),
+    ).toEqual({
+      line: { rawName: 'peanut oil, for frying', quantity: 1, unit: 'for frying' },
+      note: null,
+      unmeasured: false,
+    })
+    expect(
+      readMeasure(
+        { rawName: 'peanut oil, for frying', quantity: 0, unit: 'cup' },
+        new Set(['to taste']),
+      ),
+    ).toEqual({
+      line: { rawName: 'peanut oil, for frying', quantity: 0, unit: '' },
+      note: 'for frying',
+      unmeasured: true,
+    })
+  })
+
+  it('keeps the amount of a line that states one beside the phrase', () => {
+    expect(readMeasure({ rawName: 'flour, for dusting', quantity: 2, unit: 'cup' })).toEqual({
+      line: { rawName: 'flour, for dusting', quantity: 2, unit: 'cup' },
+      note: null,
+      unmeasured: false,
+    })
+  })
+})
+
+describe('an amount the paper writes as one plain number', () => {
+  it.each([
+    ['2', 2],
+    ['1.5', 1.5],
+    ['⅓', 1 / 3],
+    ['1/3', 1 / 3],
+    ['2/4', 0.5],
+    ['1 1/3', 4 / 3],
+    ['1-1/3', 4 / 3],
+    ['1½', 1.5],
+  ])('%s reads as %d', (text, value) => {
+    expect(plainAmount(text)).toBeCloseTo(value, 6)
+  })
+
+  it.each(['2 or 4', '2-3', '1 to 2', 'a pinch', ''])('%s is not one plain number', (text) => {
+    expect(plainAmount(text)).toBeNull()
   })
 })

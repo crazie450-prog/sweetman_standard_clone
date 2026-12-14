@@ -44,7 +44,12 @@ export class SubscriptionGuard implements CanActivate {
 
     const org = await this.prisma.client.organization.findUnique({
       where: { id: tenant.organizationId },
-      select: { subscriptionStatus: true, trialEndsAt: true, currentPeriodEnd: true },
+      select: {
+        subscriptionStatus: true,
+        trialEndsAt: true,
+        currentPeriodEnd: true,
+        pastDueSince: true,
+      },
     })
     if (!org) return true
 

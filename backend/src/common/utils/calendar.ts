@@ -55,6 +55,14 @@ export function dayKey(date: Date, zone = UTC): string {
   return `${pad(year, 4)}-${pad(month)}-${pad(day)}`
 }
 
+export function hourOf(date: Date, zone = UTC): number {
+  return wallClock(date, zone).hour
+}
+
+/** A calendar day as a DATE column takes it, and back. */
+export const dateOfDay = (key: string) => new Date(`${key}T00:00:00Z`)
+export const dayOfDate = (date: Date) => date.toISOString().slice(0, 10)
+
 export function monthKey(date: Date, zone = UTC): string {
   return dayKey(date, zone).slice(0, 7)
 }

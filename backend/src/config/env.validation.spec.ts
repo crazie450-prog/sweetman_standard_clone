@@ -1,13 +1,35 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { parse } from 'dotenv'
 import { validateEnv } from './env.validation'
 
 const base = {
   DATABASE_URL: 'postgresql://nexus:nexus@localhost:5432/nexus',
+  DATABASE_SYSTEM_URL: 'postgresql://nexus:nexus@localhost:5432/nexus',
   REDIS_URL: 'redis://localhost:6379',
   JWT_ACCESS_SECRET: 'a'.repeat(32),
   JWT_REFRESH_SECRET: 'b'.repeat(32),
 }
 
 describe('validateEnv', () => {
+  it('starts on the example file once the two JWT secrets are filled in', () => {
+    const example = parse(readFileSync(join(__dirname, '../../.env.example')))
+    const env = validateEnv({
+      ...example,
+      JWT_ACCESS_SECRET: 'a'.repeat(32),
+      JWT_REFRESH_SECRET: 'b'.repeat(32),
+    })
+    expect(env.STORAGE_PROVIDER).toBeUndefined()
+    expect(env.S3_ENDPOINT).toBeUndefined()
+    expect(env.ERROR_REPORTER).toBeUndefined()
+  })
+
+  it('refuses one secret for both access and refresh tokens', () => {
+    expect(() => validateEnv({ ...base, JWT_REFRESH_SECRET: base.JWT_ACCESS_SECRET })).toThrow(
+      /JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET/,
+    )
+  })
+
   it('starts on the stub billing provider without any Stripe key', () => {
     expect(validateEnv(base).BILLING_PROVIDER).toBe('stub')
   })
@@ -40,6 +62,24 @@ describe('validateEnv', () => {
     expect(env.BILLING_PER_LOCATION).toBe('true')
   })
 
+  it('asks for a sender before production mails anyone', () => {
+    const production = {
+      ...base,
+      APP_ENV: 'production',
+      DOCUMENT_EXTRACTOR: 'gemini',
+      GEMINI_API_KEY: 'k',
+      BILLING_PROVIDER: 'stripe',
+      STRIPE_SECRET_KEY: 'sk_live_x',
+      STRIPE_WEBHOOK_SECRET: 'whsec_x',
+      MAIL_PROVIDER: 'resend',
+      RESEND_API_KEY: 're_x',
+    }
+    expect(() => validateEnv(production)).toThrow(/MAIL_FROM is required/)
+    expect(
+      validateEnv({ ...production, MAIL_FROM: 'Nexus <no-reply@nexus.example>' }).MAIL_FROM,
+    ).toContain('no-reply')
+  })
+
   it('refuses to start on a real provider that has no key, whichever service it is', () => {
     expect(() => validateEnv({ ...base, DOCUMENT_EXTRACTOR: 'ai' })).toThrow(
       /GEMINI_API_KEY is required when DOCUMENT_EXTRACTOR is ai/,
@@ -63,18 +103,15 @@ describe('validateEnv', () => {
   })
 
   it('starts on every stand-in with no key at all, and on each real provider once its key is there', () => {
-    expect(validateEnv(base)).toMatchObject({ DOCUMENT_EXTRACTOR: 'stub', MAIL_PROVIDER: 'none' })
+    expect(validateEnv(base)).toMatchObject({
+      DOCUMENT_EXTRACTOR: 'stub',
+      MAIL_PROVIDER: 'none',
+    })
     expect(
       validateEnv({ ...base, DOCUMENT_EXTRACTOR: 'claude', ANTHROPIC_API_KEY: 'k' }),
     ).toMatchObject({ ANTHROPIC_MODEL: 'claude-opus-5-5', ANTHROPIC_EFFORT: 'low' })
-    expect(validateEnv({ ...base, DOCUMENT_EXTRACTOR: 'pair', GEMINI_API_KEY: 'k' })).toMatchObject(
-      {
-        GEMINI_DRAFT_MODEL: 'gemini-3.5-flash-lite',
-        GEMINI_REVIEW_MODEL: 'gemini-3.8-flash',
-      },
-    )
-    expect(() => validateEnv({ ...base, DOCUMENT_EXTRACTOR: 'pair' })).toThrow(
-      /GEMINI_API_KEY is required/,
+    expect(() => validateEnv({ ...base, DOCUMENT_EXTRACTOR: 'pair', GEMINI_API_KEY: 'k' })).toThrow(
+      /DOCUMENT_EXTRACTOR: Invalid option: expected one of "stub"\|"ai"\|"gemini"\|"claude"/,
     )
     expect(() =>
       validateEnv({
@@ -127,7 +164,14 @@ describe('validateEnv', () => {
         GEMINI_API_KEY: 'g',
       }).BILLING_PROVIDER,
     ).toBe('stripe')
-    expect(validateEnv({ ...live, NODE_ENV: 'production' }).BILLING_PROVIDER).toBe('stripe')
+    expect(
+      validateEnv({
+        ...live,
+        NODE_ENV: 'production',
+        DOCUMENT_EXTRACTOR: 'gemini',
+        GEMINI_API_KEY: 'g',
+      }).BILLING_PROVIDER,
+    ).toBe('stripe')
     expect(
       validateEnv({ ...live, STRIPE_SECRET_KEY: 'sk_test_x', APP_ENV: 'staging' }).APP_ENV,
     ).toBe('staging')
@@ -153,6 +197,23 @@ describe('validateEnv', () => {
     expect(validateEnv({ ...base, NODE_ENV: 'production', APP_ENV: 'staging' }).APP_ENV).toBe(
       'staging',
     )
-    expect(validateEnv({ ...base, NODE_ENV: 'production' }).NODE_ENV).toBe('production')
+    // NODE_ENV=production with no APP_ENV is production everywhere, here too
+    expect(() => validateEnv({ ...base, NODE_ENV: 'production' })).toThrow(
+      /DOCUMENT_EXTRACTOR.*stand-in/,
+    )
+  })
+
+  it('starts on versioned Gemini models and refuses an alias, naming the variable', () => {
+    expect(validateEnv(base)).toMatchObject({
+      GEMINI_MODEL: 'gemini-3.8-flash',
+      ANTHROPIC_MODEL: 'claude-opus-5-5',
+    })
+    expect(() => validateEnv({ ...base, GEMINI_MODEL: 'gemini-flash-lite-latest' })).toThrow(
+      /GEMINI_MODEL: GEMINI_MODEL names a model alias/,
+    )
+    expect(() => validateEnv({ ...base, GEMINI_MODEL: 'gemini-pro' })).toThrow(/GEMINI_MODEL/)
+    expect(validateEnv({ ...base, GEMINI_MODEL: 'gemini-3.5-flash-lite' }).GEMINI_MODEL).toBe(
+      'gemini-3.5-flash-lite',
+    )
   })
 })

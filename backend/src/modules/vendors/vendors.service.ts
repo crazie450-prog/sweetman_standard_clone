@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
 import type { Prisma } from '../../generated/prisma/client'
 import { notFoundOr } from '../../common/utils/missing'
@@ -154,24 +154,33 @@ export class VendorsService {
   }
 
   async remove(id: string) {
-    const vendor = await this.prisma.client.vendor.findUnique({
-      where: { id },
-      select: { name: true },
+    await this.prisma.client.$transaction(async (tx) => {
+      const vendor = await tx.vendor.findUnique({ where: { id }, select: { name: true } })
+      if (!vendor)
+        throw new NotFoundException({ code: 'VENDOR_NOT_FOUND', message: 'Vendor not found' })
+      await tx.$executeRaw`SELECT 1 FROM "Vendor" WHERE "id" = ${id} FOR UPDATE`
+      const invoices = await acrossLocations(() => tx.invoice.count({ where: { vendorId: id } }))
+      if (invoices > 0) {
+        throw new BadRequestException({
+          code: 'VENDOR_IN_USE',
+          message: `${vendor.name} is named on ${invoices} ${invoices === 1 ? 'invoice' : 'invoices'}, which keep the record of what was received; mark the vendor inactive instead`,
+        })
+      }
+      const orders = await acrossLocations(() =>
+        tx.purchaseDraft.count({ where: { vendorId: id, status: { in: ['draft', 'approved'] } } }),
+      )
+      if (orders > 0) {
+        throw new BadRequestException({
+          code: 'VENDOR_IN_USE',
+          message: `${vendor.name} has ${orders} open ${orders === 1 ? 'order' : 'orders'} on Purchasing; deliver or cancel ${orders === 1 ? 'it' : 'them'} first, or mark the vendor inactive instead`,
+        })
+      }
+      try {
+        await tx.vendor.delete({ where: { id } })
+      } catch (e) {
+        throw notFoundOr(e, 'Vendor not found')
+      }
     })
-    const invoices = vendor
-      ? await acrossLocations(() => this.prisma.client.invoice.count({ where: { vendorId: id } }))
-      : 0
-    if (vendor && invoices > 0) {
-      throw new BadRequestException({
-        code: 'VENDOR_IN_USE',
-        message: `${vendor.name} is named on ${invoices} ${invoices === 1 ? 'invoice' : 'invoices'}, which keep the record of what was received; mark the vendor inactive instead`,
-      })
-    }
-    try {
-      await this.prisma.client.vendor.delete({ where: { id } })
-    } catch (e) {
-      throw notFoundOr(e, 'Vendor not found')
-    }
     return { ok: true }
   }
 }

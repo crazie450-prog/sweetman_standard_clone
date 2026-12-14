@@ -1,5 +1,5 @@
 import { UnitsModule } from '../units/units.module'
-import { Module } from '@nestjs/common'
+import { Logger, Module } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import type { AppConfig } from '../../config/env.validation'
 import { extractorChoice } from '../../config/integrations'
@@ -9,13 +9,14 @@ import {
   StubExtractor,
   ClaudeExtractor,
   GeminiExtractor,
-  PairExtractor,
   type DocumentExtractor,
 } from './extraction'
 import { DocumentsQueue, DocumentsWorker } from './documents.queue'
 import { CostingModule } from '../../costing/costing.module'
 import { DocumentsController } from './documents.controller'
 import { DocumentsService } from './documents.service'
+
+const readingLog = new Logger('RecipeReading')
 
 @Module({
   imports: [StorageModule, CostingModule, UnitsModule],
@@ -33,13 +34,7 @@ import { DocumentsService } from './documents.service'
           return new GeminiExtractor({
             apiKey: config.getOrThrow('GEMINI_API_KEY', { infer: true }),
             model: config.getOrThrow('GEMINI_MODEL', { infer: true }),
-          })
-        }
-        if (choice === 'pair') {
-          return new PairExtractor({
-            apiKey: config.getOrThrow('GEMINI_API_KEY', { infer: true }),
-            draftModel: config.getOrThrow('GEMINI_DRAFT_MODEL', { infer: true }),
-            reviewModel: config.getOrThrow('GEMINI_REVIEW_MODEL', { infer: true }),
+            trace: (step, detail) => readingLog.log(`${step} ${JSON.stringify(detail)}`),
           })
         }
         if (choice === 'claude') {

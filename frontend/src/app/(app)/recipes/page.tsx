@@ -19,6 +19,7 @@ import {
   THead,
   TR,
   Progress,
+  QueryError,
 } from '@/components/ui'
 import { DocumentUploadButton, PendingReview } from '@/components/documents/DocumentUpload'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
@@ -123,7 +124,7 @@ export default function RecipesPage() {
 
   const { data: org } = useQuery(queries.organization())
   const orgTarget = org?.foodCostTargetPct ?? 30
-  const { data: recipes = [], isLoading } = useQuery(queries.recipes())
+  const { data: recipes = [], isLoading, isError, error, refetch } = useQuery(queries.recipes())
 
   const { data: categories = [] } = useQuery(queries.categories('recipe'))
 
@@ -140,8 +141,14 @@ export default function RecipesPage() {
 
   const whereServed = (r: { location: { name: string } | null }) =>
     r.location?.name ?? 'All locations'
-  const unpricedNote = (r: { unpriced: number }) =>
-    r.unpriced > 0 ? `${r.unpriced} ingredient${r.unpriced === 1 ? '' : 's'} without a price` : null
+  const unpricedNote = (r: { unpriced: number; unmeasured?: number }) =>
+    [
+      r.unpriced > 0 && `${r.unpriced} ingredient${r.unpriced === 1 ? '' : 's'} without a price`,
+      (r.unmeasured ?? 0) > 0 &&
+        `${r.unmeasured} line${r.unmeasured === 1 ? '' : 's'} without a quantity`,
+    ]
+      .filter(Boolean)
+      .join(', ') || null
 
   const targetOf = (r: { targetFoodCostPct: number | null }) => r.targetFoodCostPct ?? orgTarget
   const overTarget = (r: { foodCostPct: number | null; targetFoodCostPct: number | null }) =>
@@ -160,7 +167,7 @@ export default function RecipesPage() {
     <>
       <PageHeader
         title="Recipes"
-        subtitle="Recipes and reusable components, costed on the organization's shared ingredient prices"
+        subtitle="Recipes and reusable components, costed at the ingredient prices of the location in the header, or the organization's shared prices under All locations"
         actions={
           can('staff') ? (
             <>
@@ -175,9 +182,11 @@ export default function RecipesPage() {
 
       <PendingReview type="recipe" />
 
-      <p className="mb-3 text-sm text-text-muted">
-        {isLoading ? 'Loading…' : `${rows.length} recipe${rows.length === 1 ? '' : 's'} found`}
-      </p>
+      {!isError && (
+        <p className="mb-3 text-sm text-text-muted">
+          {isLoading ? 'Loading…' : `${rows.length} recipe${rows.length === 1 ? '' : 's'} found`}
+        </p>
+      )}
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <SearchInput
@@ -246,6 +255,10 @@ export default function RecipesPage() {
           <div className="flex items-center justify-center gap-2 py-10 text-text-muted">
             <Spinner size="sm" /> Loading recipes…
           </div>
+        </Card>
+      ) : isError ? (
+        <Card>
+          <QueryError title="The recipes could not be loaded." error={error} onRetry={refetch} />
         </Card>
       ) : rows.length === 0 ? (
         <Card>

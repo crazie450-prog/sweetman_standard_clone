@@ -1,0 +1,77 @@
+{
+  "recipes": [
+    {
+      "name": "Smoked Trout Chowder",
+      "portions": 6,
+      "items": [
+        {
+          "rawName": "Chowder Base",
+          "quantity": 8,
+          "unit": "oz"
+        },
+        {
+          "rawName": "Smoked Trout, flaked",
+          "quantity": 2,
+          "unit": "oz"
+        },
+        {
+          "rawName": "Dill Oil",
+          "quantity": 1,
+          "unit": "tsp"
+        },
+        {
+          "rawName": "Oyster Crackers",
+          "quantity": 6,
+          "unit": ""
+        }
+      ],
+      "subRecipes": [
+        {
+          "name": "Chowder Base",
+          "items": [
+            {
+              "rawName": "Bacon, diced",
+              "quantity": 4,
+              "unit": "oz"
+            },
+            {
+              "rawName": "Onion, diced",
+              "quantity": 1,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Potatoes, diced",
+              "quantity": 2,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Fish Stock",
+              "quantity": 1,
+              "unit": "qt"
+            },
+            {
+              "rawName": "Heavy Cream",
+              "quantity": 1,
+              "unit": "cup"
+            }
+          ]
+        },
+        {
+          "name": "Dill Oil",
+          "items": [
+            {
+              "rawName": "Olive Oil",
+              "quantity": 0.5,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Dill",
+              "quantity": 1,
+              "unit": "bunch"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

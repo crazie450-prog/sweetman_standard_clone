@@ -16,9 +16,12 @@ import {
   UseInterceptors,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
+import { plainToInstance } from 'class-transformer'
+import { validateSync } from 'class-validator'
 import { catchError, throwError } from 'rxjs'
 import { ApiBody, ApiConsumes, ApiCookieAuth, ApiOperation, ApiTags } from '@nestjs/swagger'
 import { Roles } from '../../common/decorators/roles.decorator'
+import { AttemptsPerMinute } from '../../auth/rate-limit'
 import type { ExtractionPayload } from './extraction'
 import {
   DOC_TYPES,
@@ -33,8 +36,11 @@ import {
   MenuItemAliasDto,
   MenuItemAliasTargetDto,
   NameMappingDto,
+  CREATE_MISSING_GONE,
   ConfirmManyDto,
   FileUnitsDto,
+  NewIngredientDto,
+  AcceptedMatchDto,
   DocumentsQuery,
   DocumentsTypeQuery,
 } from './dto/documents.dto'
@@ -50,6 +56,45 @@ class FileSizeRefusal implements NestInterceptor {
         ),
       )
   }
+}
+
+const lineIndexes = (value: unknown): value is number[] =>
+  Array.isArray(value) && value.every((n) => Number.isInteger(n) && n >= 0)
+
+const NAMES_TO_ADD = 'names to add, each with a name and the unit it is counted in'
+const MATCHES_ACCEPTED = 'lines, each with the ingredient accepted for it'
+
+function refuseCreateMissing(createMissing: unknown) {
+  if (createMissing !== undefined)
+    throw new BadRequestException({ code: 'VALIDATION_ERROR', message: CREATE_MISSING_GONE })
+}
+
+function listOf<T extends object>(
+  type: new () => T,
+  value: unknown,
+  field: string,
+  what: string,
+): T[] {
+  if (value === undefined) return []
+  const items =
+    Array.isArray(value) && value.length <= 500
+      ? value.map((item: unknown) => plainToInstance(type, item))
+      : null
+  if (
+    !items ||
+    items.some(
+      (item) =>
+        typeof item !== 'object' ||
+        item === null ||
+        validateSync(item, { whitelist: true, forbidNonWhitelisted: true }).length > 0,
+    )
+  ) {
+    throw new BadRequestException({
+      code: 'VALIDATION_ERROR',
+      message: `${field} must be a list of ${what}`,
+    })
+  }
+  return items
 }
 
 @ApiTags('documents')
@@ -139,6 +184,7 @@ export class DocumentsController {
 
   @Post('documents')
   @Roles('staff')
+  @AttemptsPerMinute(60)
   @UseInterceptors(FileSizeRefusal, FileInterceptor('file', { limits: { fileSize: MAX_SIZE } }))
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -157,9 +203,21 @@ export class DocumentsController {
 
   @Post('documents/:id/retry')
   @Roles('staff')
+  @AttemptsPerMinute(30)
   @ApiOperation({ summary: 'Re-queue a failed document' })
   retry(@Param('id') id: string) {
     return this.documents.retry(id)
+  }
+
+  @Post('documents/:id/read-again')
+  @Roles('staff')
+  @AttemptsPerMinute(30)
+  @ApiOperation({
+    summary:
+      'Read a document again instead of keeping the reading it reused from an earlier upload of the same file',
+  })
+  readAgain(@Param('id') id: string) {
+    return this.documents.readAgain(id)
   }
 
   @Delete('documents/:id')
@@ -190,7 +248,7 @@ export class DocumentsController {
   @Roles('manager')
   @ApiOperation({
     summary:
-      'Add the new ingredients of this file in the unit chosen for them, and record the conversions its lines need',
+      'Add the new ingredients of this file in the unit chosen for them, the phrases confirmed as units of the organization, and the conversions its lines need',
   })
   saveFileUnits(@Param('id') id: string, @Body() dto: FileUnitsDto) {
     return this.documents.saveFileUnits(id, dto)
@@ -207,14 +265,19 @@ export class DocumentsController {
     @Param('id') id: string,
     @Body('payload') payload?: unknown,
     @Body('createMissing') createMissing?: unknown,
+    @Body('createNames') createNames?: unknown,
+    @Body('acceptedMatches') acceptedMatches?: unknown,
   ) {
-    if (createMissing !== undefined && typeof createMissing !== 'boolean') {
-      throw new BadRequestException({
-        code: 'VALIDATION_ERROR',
-        message: 'createMissing must be a boolean value',
-      })
-    }
-    return this.documents.check(id, payload, { createMissing: createMissing === true })
+    refuseCreateMissing(createMissing)
+    return this.documents.check(id, payload, {
+      createNames: listOf(NewIngredientDto, createNames, 'createNames', NAMES_TO_ADD),
+      acceptedMatches: listOf(
+        AcceptedMatchDto,
+        acceptedMatches,
+        'acceptedMatches',
+        MATCHES_ACCEPTED,
+      ),
+    })
   }
 
   @Post('documents/:id/confirm')
@@ -224,14 +287,28 @@ export class DocumentsController {
     @Param('id') id: string,
     @Body('payload') payload?: ExtractionPayload,
     @Body('createMissing') createMissing?: unknown,
+    @Body('createNames') createNames?: unknown,
+    @Body('acceptedPriceJumps') acceptedPriceJumps?: unknown,
+    @Body('acceptedMatches') acceptedMatches?: unknown,
   ) {
-    if (createMissing !== undefined && typeof createMissing !== 'boolean') {
+    refuseCreateMissing(createMissing)
+    const accepted = acceptedPriceJumps ?? []
+    if (!lineIndexes(accepted)) {
       throw new BadRequestException({
         code: 'VALIDATION_ERROR',
-        message: 'createMissing must be a boolean value',
+        message: 'acceptedPriceJumps must be a list of line indexes',
       })
     }
-    return this.documents.confirm(id, payload, { createMissing: createMissing === true })
+    return this.documents.confirm(id, payload, {
+      createNames: listOf(NewIngredientDto, createNames, 'createNames', NAMES_TO_ADD),
+      acceptedPriceJumps: accepted,
+      acceptedMatches: listOf(
+        AcceptedMatchDto,
+        acceptedMatches,
+        'acceptedMatches',
+        MATCHES_ACCEPTED,
+      ),
+    })
   }
 
   @Post('documents/confirm-many')
@@ -247,10 +324,18 @@ export class DocumentsController {
         message: 'edited must be one of the documents in ids',
       })
     }
+    const named = (dto.accepted ?? []).map((a) => a.id)
+    if (named.some((id) => !dto.ids.includes(id)) || new Set(named).size !== named.length) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'accepted names each document at most once, and only documents in ids',
+      })
+    }
     return this.documents.confirmMany(
       dto.ids,
-      { createMissing: dto.createMissing === true },
+      { createNames: dto.createNames ?? [] },
       dto.edited,
+      dto.accepted,
     )
   }
 }

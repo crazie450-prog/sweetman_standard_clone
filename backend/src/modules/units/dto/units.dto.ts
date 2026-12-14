@@ -1,9 +1,13 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger'
 import { IsNotEmpty, IsOptional, IsPositive, IsString, MaxLength } from 'class-validator'
 import { Factor } from '../../../common/validation/numeric'
+import { TrimmedName } from '../../../common/validation/trimmed'
 
 export class CreateUnitConversionDto {
-  @ApiPropertyOptional({ description: 'Empty applies the rule to every ingredient' })
+  @ApiPropertyOptional({
+    description:
+      'Required when one unit is a weight and the other a volume, unless the rule is for a recipe; otherwise empty applies the rule to every ingredient',
+  })
   @IsOptional()
   @IsString()
   ingredientId?: string
@@ -37,3 +41,9 @@ export class CreateUnitConversionDto {
 export class UpdateUnitConversionDto extends PartialType(CreateUnitConversionDto, {
   skipNullProperties: false,
 }) {}
+
+export class CreateMeasurementUnitDto {
+  @ApiProperty({ example: 'to taste', description: 'A unit the built-in catalogue does not carry' })
+  @TrimmedName(16)
+  name!: string
+}

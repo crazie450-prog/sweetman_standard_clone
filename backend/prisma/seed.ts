@@ -1,11 +1,12 @@
 import 'dotenv/config'
 import * as argon2 from 'argon2'
 import { PrismaPg } from '@prisma/adapter-pg'
-import { PrismaClient } from '../src/generated/prisma/client'
+import { PrismaClient, type Prisma } from '../src/generated/prisma/client'
 import { recalcOrganizationWith } from '../src/costing/costing.service'
+import { theoreticalUsage } from '../src/costing/theoretical-usage'
 
 const prisma = new PrismaClient({
-  adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }),
+  adapter: new PrismaPg({ connectionString: process.env.DATABASE_SYSTEM_URL }),
 })
 
 const PASSWORD = 'Nexus_dev1'
@@ -58,6 +59,9 @@ async function main() {
       state: 'CA',
       country: 'US',
     },
+  })
+  await prisma.measurementUnit.create({
+    data: { organizationId: orgA.id, code: 'to taste', label: 'to taste' },
   })
 
   const [downtown, riverside, airport] = await Promise.all(
@@ -191,6 +195,9 @@ async function main() {
         ingredientId: butter.id,
         name: 'DD BUTTER UNSALTED 1LB',
         sku: 'DD-1147',
+        packName: 'case',
+        packSize: 36,
+        packUnit: 'lb',
       },
       {
         organizationId: orgA.id,
@@ -198,6 +205,9 @@ async function main() {
         ingredientId: cream.id,
         name: 'DD CREAM HEAVY 33% QT',
         sku: 'DD-2210',
+        packName: 'case',
+        packSize: 12,
+        packUnit: 'qt',
       },
       {
         organizationId: orgA.id,
@@ -213,6 +223,17 @@ async function main() {
         sku: 'MED-77',
       },
     ],
+  })
+
+  // Delivery days are set per vendor and location; Prime Meats Co. has none, so the general
+  // number of days to cover applies to it.
+  const thisWeek = new Date(new Date().toISOString().slice(0, 10))
+  await prisma.deliverySchedule.createMany({
+    data: [
+      { vendorId: vendorsA[2].id, locationId: downtown.id, weekdays: [2, 5] },
+      { vendorId: vendorsA[2].id, locationId: riverside.id, weekdays: [3] },
+      { vendorId: vendorsA[1].id, locationId: downtown.id, weekdays: [1] },
+    ].map((s) => ({ ...s, organizationId: orgA.id, weekOf: thisWeek })),
   })
 
   // One shared ingredient, bought on its own terms at one of the locations.
@@ -318,7 +339,10 @@ async function main() {
     })
 
   const marinara = await rec('Marinara Sauce', 'Components', 12)
-  const duxelles = await rec('Duxelles', 'Components', 8, null, { yieldAmount: 2.7, yieldUnit: 'kg' })
+  const duxelles = await rec('Duxelles', 'Components', 8, null, {
+    yieldAmount: 2.7,
+    yieldUnit: 'kg',
+  })
   const crepes = await rec('Crêpes', 'Components', 24, null, { yieldAmount: 24, yieldUnit: 'ea' })
   const wellington = await rec('Beef Wellington', 'Mains', 4)
   const steakFrites = await rec('Steak Frites', 'Mains', 2)
@@ -383,6 +407,7 @@ async function main() {
         unit: 'kg',
         cost: 924,
         notes: 'Invoice #INV-2231 (Prime Meats)',
+        createdAt: day(4),
       },
       {
         organizationId: orgA.id,
@@ -589,13 +614,117 @@ async function main() {
     }
   }
 
+  const COUNT_DAYS = SALES_DAYS
+  const OVER_PLAN = [1.03, 1.06, 1.02, 1.05, 1.04]
+  const countedRecipes = await prisma.recipe.findMany({
+    where: { organizationId: orgA.id },
+    include: { ingredients: true, components: true },
+  })
+  const countedDishes = await prisma.menuItem.findMany({
+    where: { organizationId: orgA.id },
+    include: { recipes: true },
+  })
+  const catalogue = await prisma.ingredient.findMany({ where: { organizationId: orgA.id } })
+  const stockUnits = new Map(catalogue.map((i) => [i.id, i.unit]))
+  const recorded = await prisma.inventoryTransaction.findMany({
+    where: { organizationId: orgA.id, locationId: downtown.id },
+  })
+  const dayOf = (at: Date) => Math.floor((Date.now() - at.getTime()) / (24 * 3600 * 1000))
+  const surplus = new Map<string, number>()
+  const counted: Prisma.InventoryTransactionCreateManyInput[] = []
+  for (let ago = COUNT_DAYS - 1; ago >= 0; ago--) {
+    const sold = await prisma.saleItem.findMany({
+      where: {
+        sale: {
+          organizationId: orgA.id,
+          locationId: downtown.id,
+          date: { gt: day(ago + 1), lte: day(ago) },
+        },
+      },
+    })
+    const { total } = theoreticalUsage({
+      recipes: countedRecipes.map((r) => ({
+        id: r.id,
+        portions: r.portions,
+        yieldAmount: r.yieldAmount === null ? null : Number(r.yieldAmount),
+        yieldUnit: r.yieldUnit,
+        ingredients: r.ingredients.map((line) => ({
+          ingredientId: line.ingredientId,
+          quantity: Number(line.quantity),
+          unit: line.unit,
+        })),
+        components: r.components.map((line) => ({
+          componentId: line.componentId,
+          quantity: Number(line.quantity),
+          unit: line.unit,
+        })),
+      })),
+      menuItems: countedDishes.map((m) => ({
+        id: m.id,
+        name: m.name,
+        recipes: m.recipes.map((link) => ({
+          recipeId: link.recipeId,
+          portions: Number(link.portions),
+        })),
+      })),
+      sales: sold.map((item) => ({ menuItemId: item.menuItemId, quantity: Number(item.quantity) })),
+      units: stockUnits,
+    })
+    catalogue
+      .filter((ingredient) => ingredient.id !== eggs.id)
+      .forEach((ingredient, index) => {
+        const planned = total.get(ingredient.id) ?? 0
+        if (planned <= 0) return
+        const price = Number(ingredient.costPerUnit)
+        const consumed = planned * OVER_PLAN[(index + ago) % OVER_PLAN.length]
+        const thatDay = recorded.filter(
+          (t) => t.ingredientId === ingredient.id && dayOf(t.createdAt) === ago,
+        )
+        const onRecord = thatDay
+          .filter((t) => t.type !== 'RECEIVE')
+          .reduce((sum, t) => sum - Number(t.quantity), 0)
+        const arrived = thatDay
+          .filter((t) => t.type === 'RECEIVE')
+          .reduce((sum, t) => sum + Number(t.quantity), 0)
+        const ahead = (surplus.get(ingredient.id) ?? 0) + arrived
+        const delivered = Math.round(Math.max(0, consumed - ahead) * 1000) / 1000
+        surplus.set(ingredient.id, Math.max(0, ahead - consumed))
+        const missing = Math.round(Math.max(0, consumed - onRecord) * 1000) / 1000
+        if (delivered > 0)
+          counted.push({
+            organizationId: orgA.id,
+            locationId: downtown.id,
+            ingredientId: ingredient.id,
+            type: 'RECEIVE',
+            quantity: delivered,
+            unit: ingredient.unit,
+            cost: Math.round(delivered * price * 100) / 100,
+            notes: 'Daily delivery',
+            createdAt: new Date(day(ago).getTime() - 120 * 1000),
+          })
+        if (missing > 0)
+          counted.push({
+            organizationId: orgA.id,
+            locationId: downtown.id,
+            ingredientId: ingredient.id,
+            type: 'COUNT',
+            quantity: -missing,
+            unit: ingredient.unit,
+            cost: Math.round(missing * price * 100) / 100,
+            notes: 'Closing stock count',
+            createdAt: new Date(day(ago).getTime() - 60 * 1000),
+          })
+      })
+  }
+  await prisma.inventoryTransaction.createMany({ data: counted })
+
   await prisma.invoice.create({
     data: {
       organizationId: orgA.id,
       locationId: downtown.id,
       vendorId: vendorsA[0].id,
       number: 'INV-2231',
-      invoiceDate: day(0),
+      invoiceDate: day(4),
       status: 'confirmed',
       subtotal: 924,
       tax: 0,
@@ -616,8 +745,20 @@ async function main() {
   })
 
   const invoiceLines = [
-    { ingredientId: tomatoes.id, description: 'San Marzano Tomatoes', quantity: 20, unit: 'kg', unitPrice: 4.8 },
-    { ingredientId: oliveOil.id, description: 'Olive Oil (Extra Virgin)', quantity: 6, unit: 'l', unitPrice: 9.2 },
+    {
+      ingredientId: tomatoes.id,
+      description: 'San Marzano Tomatoes',
+      quantity: 20,
+      unit: 'kg',
+      unitPrice: 4.8,
+    },
+    {
+      ingredientId: oliveOil.id,
+      description: 'Olive Oil (Extra Virgin)',
+      quantity: 6,
+      unit: 'l',
+      unitPrice: 9.2,
+    },
   ]
   const invoiceSubtotal = invoiceLines.reduce((sum, l) => sum + l.quantity * l.unitPrice, 0)
   await prisma.invoice.create({
@@ -661,18 +802,6 @@ async function main() {
       emailVerified: true,
     },
   })
-  await prisma.user.create({
-    data: {
-      organizationId: orgB.id,
-      email: 'platform@nexus.app',
-      hashedPassword: hashed,
-      fullName: 'Nexus Platform Admin',
-      role: 'admin',
-      isPlatformAdmin: true,
-      emailVerified: true,
-    },
-  })
-
   const vendorB = await prisma.vendor.create({
     data: { organizationId: orgB.id, name: 'Prime Meats Co.', contact: 'bella@primemeats.com' },
   })
@@ -696,6 +825,7 @@ async function main() {
       sku: 'PM-441',
     },
   })
+  await stock(beefB.id, [[mainB.id, 5]])
 
   const recB = await prisma.recipe.create({
     data: { organizationId: orgB.id, name: 'Marinara Sauce', portions: 10 },
@@ -737,6 +867,27 @@ async function main() {
       name: 'Lunch',
       locations: { create: [{ locationId: downtown.id }] },
       items: { create: [{ menuItemId: miPasta.id, sortOrder: 0 }] },
+    },
+  })
+
+  console.log('— Nexus Platform…')
+  const platformOrg = await prisma.organization.create({
+    data: {
+      name: 'Nexus Platform',
+      slug: 'nexus-platform',
+      ownerName: 'Nexus Platform Admin',
+      ownerEmail: 'platform@nexus.app',
+    },
+  })
+  await prisma.user.create({
+    data: {
+      organizationId: platformOrg.id,
+      email: 'platform@nexus.app',
+      hashedPassword: hashed,
+      fullName: 'Nexus Platform Admin',
+      role: 'admin',
+      isPlatformAdmin: true,
+      emailVerified: true,
     },
   })
 

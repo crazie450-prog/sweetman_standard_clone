@@ -1,5 +1,5 @@
 import type { DocumentStatus } from '@/components/ui'
-import type { ExtractionPayload } from './documents'
+import type { ExtractionPayload, ModelReading } from './documents'
 
 export type AdminOrganization = {
   id: string
@@ -102,6 +102,7 @@ export type QueueState = {
 export type AdminQueueDetail = QueueJob & {
   attempts: AdminJobAttempts | null
   versions: number
+  reading: ModelReading | null
   payload: ExtractionPayload | null
   unresolved: { rawName: string; lines: number }[]
   ingredients: { id: string; name: string }[]

@@ -1,0 +1,40 @@
+{
+  "recipes": [
+    {
+      "name": "Brown Butter Financiers",
+      "yieldQty": 12,
+      "items": [
+        {
+          "rawName": "butter",
+          "quantity": 150,
+          "unit": "g"
+        },
+        {
+          "rawName": "ground almonds",
+          "quantity": 90,
+          "unit": "g"
+        },
+        {
+          "rawName": "plain flour",
+          "quantity": 45,
+          "unit": "g"
+        },
+        {
+          "rawName": "icing sugar",
+          "quantity": 180,
+          "unit": "g"
+        },
+        {
+          "rawName": "egg whites",
+          "quantity": 150,
+          "unit": "ml"
+        },
+        {
+          "rawName": "honey",
+          "quantity": 15,
+          "unit": "ml"
+        }
+      ]
+    }
+  ]
+}

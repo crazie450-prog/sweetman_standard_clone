@@ -9,7 +9,9 @@ import {
   wouldCreateCycle,
 } from './costing.core'
 import type { IngredientConversion } from './units'
-import { acrossLocations } from '../tenancy/tenant-context'
+import { acrossLocations, requireTenant } from '../tenancy/tenant-context'
+import { num, type Numeric } from '../common/utils/decimal'
+import { costHere } from '../modules/ingredients/pricing'
 import { lockKey, serialized, type Serial } from '../common/utils/serialize'
 
 const RECALC_TIMEOUT_MS = 30_000
@@ -20,6 +22,10 @@ export class CostingService {
 
   async recalcOrganization(organizationId: string): Promise<number> {
     return recalcOrganizationWith(this.prisma.client, organizationId)
+  }
+
+  costsHere(): Promise<CostsHere> {
+    return costsHereWith(this.prisma.client)
   }
 
   async assertEdgeAllowed(
@@ -172,4 +178,71 @@ async function recalcWithin(client: Serial, organizationId: string): Promise<num
     })
   }
   return changed.length
+}
+
+export type CostsHere = (recipeId: string, stored: Numeric) => number
+
+export function costsHereWith(client: TenantScopedClient): Promise<CostsHere> {
+  const ctx = requireTenant()
+  return recipeCostsAt(client, ctx.organizationId, ctx.locationId)
+}
+
+export async function recipeCostsAt(
+  client: TenantScopedClient,
+  organizationId: string,
+  locationId: string | null,
+): Promise<CostsHere> {
+  if (!locationId) return (_recipeId, stored) => num(stored)
+  const costs = await acrossLocations(async () => {
+    const [recipes, edges, rulesFor] = await Promise.all([
+      client.recipe.findMany({
+        where: { organizationId },
+        select: {
+          id: true,
+          portions: true,
+          yieldAmount: true,
+          yieldUnit: true,
+          ingredients: {
+            select: {
+              quantity: true,
+              unit: true,
+              ingredientId: true,
+              ingredient: {
+                select: {
+                  costPerUnit: true,
+                  unit: true,
+                  perLocation: { where: { locationId }, select: { costPerUnit: true } },
+                },
+              },
+            },
+          },
+        },
+      }),
+      client.recipeComponent.findMany({
+        where: { parent: { organizationId } },
+        select: { parentId: true, componentId: true, quantity: true, unit: true },
+      }),
+      conversionRules(client, organizationId),
+    ])
+    return computeAllCosts(
+      toCostRecipes(
+        recipes.map((r) => ({
+          ...r,
+          ingredients: r.ingredients.map((i) => ({
+            ...i,
+            ingredient: { costPerUnit: costHere(i.ingredient), unit: i.ingredient.unit },
+          })),
+        })),
+        rulesFor,
+      ),
+      edges.map((e) => ({
+        parentId: e.parentId,
+        componentId: e.componentId,
+        quantity: e.quantity.toNumber(),
+        unit: e.unit,
+      })),
+      (parentId, componentId) => measuringRules(rulesFor, parentId, componentId),
+    )
+  })
+  return (recipeId, stored) => costs.get(recipeId) ?? num(stored)
 }

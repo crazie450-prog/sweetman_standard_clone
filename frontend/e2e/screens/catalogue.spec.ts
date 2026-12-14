@@ -1,8 +1,10 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
 import sharp from 'sharp'
 import {
   apiGet,
   apiUrl,
+  choicesOf,
   dataRows,
   dialog,
   expectToast,
@@ -205,7 +207,9 @@ test.describe('Ingredients', () => {
     await page.goto('/recipes/new')
     await settled(page)
     await page.getByRole('button', { name: 'Continue' }).click()
-    await expect(page.getByLabel('Ingredient').first()).toContainText(probe)
+    const picker = page.getByRole('combobox', { name: 'Ingredient' }).first()
+    await picker.click()
+    await expect(choicesOf(picker).getByRole('option', { name: probe, exact: true })).toHaveCount(1)
 
     await page.goto('/ingredients')
     await settled(page)
@@ -217,7 +221,12 @@ test.describe('Ingredients', () => {
     await page.goto('/recipes/new')
     await settled(page)
     await page.getByRole('button', { name: 'Continue' }).click()
-    await expect(page.getByLabel('Ingredient').first()).not.toContainText(probe)
+    const archivedPicker = page.getByRole('combobox', { name: 'Ingredient' }).first()
+    await archivedPicker.click()
+    await expect(choicesOf(archivedPicker).getByRole('option').first()).toBeVisible()
+    await expect(
+      choicesOf(archivedPicker).getByRole('option', { name: probe, exact: true })
+    ).toHaveCount(0)
 
     await page.goto('/ingredients')
     await settled(page)
@@ -265,6 +274,35 @@ test.describe('Ingredients', () => {
     await expect(dialog(page)).toContainText('Shared by the whole organization')
     await expect(dialog(page)).toContainText('Golden Fork — Airport only')
     await expect(dialog(page)).toContainText('Every other location keeps what it had')
+    await expect(dialog(page).getByLabel('Vendor SKU')).toHaveValue('AIR-BEEF-01')
+    await dialog(page).getByRole('button', { name: 'Cancel' }).click()
+  })
+
+  test('a form opened while a location switch is still loading shows the new location', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    await page.goto('/ingredients')
+    await settled(page)
+    await switchLocation(page, 'All locations')
+    await expect(dataRows(page).filter({ hasText: 'Beef Tenderloin' })).toBeVisible()
+
+    await page.route(
+      (url) => url.pathname === '/api/ingredients',
+      async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+        await route.continue()
+      }
+    )
+    await page
+      .getByRole('combobox', { name: 'Location' })
+      .selectOption({ label: 'Golden Fork — Airport' })
+    await dataRows(page)
+      .filter({ hasText: 'Beef Tenderloin' })
+      .getByRole('button', { name: 'Edit' })
+      .click()
+
+    await expect(dialog(page)).toContainText('Golden Fork — Airport only')
     await expect(dialog(page).getByLabel('Vendor SKU')).toHaveValue('AIR-BEEF-01')
     await dialog(page).getByRole('button', { name: 'Cancel' }).click()
   })
@@ -437,6 +475,45 @@ test.describe('Ingredients', () => {
       'and no location was pinned behind the header'
     ).toBe('')
   })
+
+  test('the ingredient form leads a manager to the Units page, asking first when the form holds text', async ({
+    page,
+  }) => {
+    await signInAs(page, 'manager')
+    await page.goto('/ingredients')
+    await settled(page)
+    await page.getByRole('button', { name: 'Add Ingredient' }).click()
+    const form = dialog(page)
+    await expect(form.getByText('A unit is not in the list?')).toBeVisible()
+    const link = form.getByRole('link', { name: 'Add it on the Units page' })
+    await expect(link).toHaveAttribute('href', '/settings/measures')
+
+    await form.getByLabel('Name').fill('Half Written Ingredient')
+    await link.click()
+    const asking = dialog(page).filter({ hasText: 'Are you sure you want to leave this page?' })
+    await expect(asking).toBeVisible()
+    await asking.getByRole('button', { name: 'Stay' }).click()
+    await expect(asking).toHaveCount(0)
+    await expect(form.getByLabel('Name')).toHaveValue('Half Written Ingredient')
+    expect(new URL(page.url()).pathname).toBe('/ingredients')
+
+    await link.click()
+    await asking.getByRole('button', { name: 'Leave' }).click()
+    await page.waitForURL('**/settings/measures')
+  })
+
+  test('the ingredient form tells a chef the same sentence as plain text', async ({ page }) => {
+    await signInAs(page, 'staff')
+    await page.goto('/ingredients')
+    await settled(page)
+    await page.getByRole('button', { name: 'Add Ingredient' }).click()
+    await expect(
+      dialog(page).getByText('A unit is not in the list? Add it on the Units page')
+    ).toBeVisible()
+    await expect(dialog(page).getByRole('link', { name: 'Add it on the Units page' })).toHaveCount(
+      0
+    )
+  })
 })
 
 test.describe('Inventory', () => {
@@ -492,6 +569,33 @@ test.describe('Inventory', () => {
 
     await adjust('Physical count', String(startHere))
     expect(await onHandAt(page, 'Unsalted Butter', locationId)).toBeCloseTo(startHere, 3)
+  })
+
+  test('a past date shows the stock as it stood then and holds the adjustments until it is cleared', async ({
+    page,
+  }) => {
+    await signInAs(page, 'owner')
+    const locationId = await workAtFirstLocation(page)
+    await page.goto('/inventory')
+    await settled(page)
+    const butter = dataRows(page).filter({ hasText: 'Unsalted Butter' })
+    await expect(butter.getByRole('button', { name: 'Adjust' })).toBeEnabled()
+
+    const day = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10)
+    const asked = page.waitForResponse(
+      (res) => res.url().includes(`/api/inventory?at=${day}`) && res.ok()
+    )
+    await page.getByLabel('Stock as of').fill(day)
+    const sent = await asked
+    expect(sent.request().headers()['x-location-id']).toBe(locationId)
+    const held = (await sent.json()) as { name: string; onHand: number }[]
+    expect(held.find((row) => row.name === 'Unsalted Butter')).toBeDefined()
+    await expect(page.getByRole('status').filter({ hasText: 'Stock as it stood' })).toBeVisible()
+    await expect(butter.getByRole('button', { name: 'Adjust' })).toBeDisabled()
+
+    await page.getByLabel('Stock as of').fill('')
+    await expect(page.getByRole('status').filter({ hasText: 'Stock as it stood' })).toHaveCount(0)
+    await expect(butter.getByRole('button', { name: 'Adjust' })).toBeEnabled()
   })
 
   test('a delivery received by hand records what it cost', async ({ page }) => {

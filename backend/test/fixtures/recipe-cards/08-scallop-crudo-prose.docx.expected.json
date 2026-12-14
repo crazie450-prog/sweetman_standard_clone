@@ -1,0 +1,35 @@
+{
+  "recipes": [
+    {
+      "name": "SCALLOP CRUDO ON RICE CRACKERS",
+      "items": [],
+      "subRecipes": [
+        {
+          "name": "YUZU PONZU",
+          "items": [
+            {
+              "rawName": "soy sauce",
+              "quantity": 0.5,
+              "unit": "cup"
+            },
+            {
+              "rawName": "yuzu juice",
+              "quantity": 0.25,
+              "unit": "cup"
+            },
+            {
+              "rawName": "mirin",
+              "quantity": 2,
+              "unit": "tbsp"
+            },
+            {
+              "rawName": "kombu",
+              "quantity": 1,
+              "unit": "ea"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

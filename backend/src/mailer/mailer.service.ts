@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
-import { mailChoice } from '../config/integrations'
+import { appEnv, mailChoice } from '../config/integrations'
 import type { Role } from '../generated/prisma/client'
 import { ROLE_NAMES } from '../common/utils/role-names'
 import type { AppConfig } from '../config/env.validation'
@@ -49,7 +49,9 @@ export class MailerService {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: this.config.get('MAIL_FROM', { infer: true }) ?? 'Nexus <onboarding@resend.dev>',
+          from:
+            this.config.get('MAIL_FROM', { infer: true })?.trim() ||
+            'Nexus <onboarding@resend.dev>',
           to: [to],
           subject,
           text,
@@ -92,6 +94,16 @@ export class MailerService {
         `The link works once and expires on ${until}. If you did not expect this invitation, you can ignore this message.`,
       ].join('\n'),
     )
+  }
+
+  /**
+   * The reset link shown to the manager or administrator who asked for it when the email did not go out.
+   * Outside production that is how a reset works without a mail provider; in production the link would let
+   * them sign in as that person, so it only ever goes to the person's own address.
+   */
+  resetLinkForCaller(token: string, emailDelivered: boolean): string | null {
+    if (emailDelivered || appEnv(this.config) === 'production') return null
+    return this.passwordResetUrl(token)
   }
 
   passwordResetUrl(token: string): string {

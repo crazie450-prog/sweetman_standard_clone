@@ -2,25 +2,38 @@
 
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { Button, Modal, TextField, UnitField, useToast } from '@/components/ui'
+import {
+  Button,
+  Modal,
+  TextField,
+  UnitField,
+  useToast,
+  ModalCancel,
+  useUnsaved,
+} from '@/components/ui'
 import { ingredientsService, type Ingredient } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useActiveLocation } from '@/lib/api/useActiveLocation'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { CategoryField } from './CategoryField'
 
-const EMPTY = { name: '', unit: 'kg', categoryId: '', costPerUnit: '' }
+const EMPTY = { name: '', unit: '', categoryId: '', costPerUnit: '' }
 
 export function NewIngredientDialog({
   open,
   onClose,
   onCreated,
+  name = '',
+  unit = EMPTY.unit,
 }: {
   open: boolean
   onClose: () => void
   onCreated: (ingredient: Ingredient) => void
+  name?: string
+  unit?: string
 }) {
-  const [form, setForm] = useState(EMPTY)
+  const [form, setForm] = useState({ ...EMPTY, name, unit })
+  const unsaved = useUnsaved(open, form)
   const toast = useToast()
   const invalidate = useInvalidate()
   const location = useActiveLocation()
@@ -60,12 +73,11 @@ export function NewIngredientDialog({
     <Modal
       open={open}
       onClose={close}
+      dirty={unsaved}
       title="New Ingredient"
       footer={
         <>
-          <Button variant="secondary" onClick={close}>
-            Cancel
-          </Button>
+          <ModalCancel onClick={close} />
           <Button onClick={submit} disabled={creation.isPending}>
             Add and use
           </Button>
@@ -83,6 +95,7 @@ export function NewIngredientDialog({
         <UnitField
           label="Base unit"
           required
+          placeholder="Choose a unit"
           help="The unit it is priced and counted in"
           value={form.unit}
           onChange={(e) => setForm((f) => ({ ...f, unit: e.target.value }))}

@@ -44,6 +44,9 @@ model Organization {
   stripeSubscriptionId String?            @unique
   planId               String?
   currentPeriodEnd     DateTime?
+  pastDueSince         DateTime?
+  subscriptionEndsAt   DateTime?
+  endedSubscriptionId  String?
   billingSeats         Int?
 
   ownerName  String?
@@ -84,8 +87,12 @@ model Organization {
   ingredientAliases IngredientAlias[]
   menuItemAliases   MenuItemAlias[]
   unitConversions   UnitConversion[]
+  measurementUnits  MeasurementUnit[]
   vendorProducts    VendorProduct[]
   purchaseDrafts    PurchaseDraft[]
+  deliverySchedules DeliverySchedule[]
+  demandForecasts   DemandForecast[]
+  rejections        PurchaseRejection[]
   billingEvents     BillingEvent[]
 
   @@index([subscriptionStatus])
@@ -115,6 +122,9 @@ model Location {
   sales           Sale[]
   productions     Production[]
   purchaseDrafts  PurchaseDraft[]
+  deliveries      DeliverySchedule[]
+  forecast        DemandForecast?
+  rejections      PurchaseRejection[]
   wasteEntries    WasteEntry[]
   transactions    InventoryTransaction[]
   invoices        Invoice[]
@@ -253,6 +263,7 @@ model Vendor {
   invoices       Invoice[]
   products       VendorProduct[]
   purchaseDrafts PurchaseDraft[]
+  deliveries     DeliverySchedule[]
 
   @@unique([organizationId, name])
   @@index([organizationId])
@@ -320,6 +331,7 @@ model Ingredient {
   aliases        IngredientAlias[]
   conversions    UnitConversion[]
   vendorProducts VendorProduct[]
+  rejections     PurchaseRejection[]
 
   @@unique([organizationId, name])
   @@index([organizationId])
@@ -412,6 +424,7 @@ model InventoryTransaction {
   ingredient   Ingredient   @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, locationId, createdAt])
+  @@index([organizationId, createdAt])
   @@index([ingredientId])
 }
 
@@ -647,6 +660,9 @@ model Invoice {
   tax      Decimal       @default(0) @db.Decimal(12, 2)
   total    Decimal       @default(0) @db.Decimal(12, 2)
 
+  printedSubtotal Decimal? @db.Decimal(12, 2)
+  printedTotal    Decimal? @db.Decimal(12, 2)
+
   documentKey String?
   notes       String?
 
@@ -700,6 +716,7 @@ model Sale {
   items        SaleItem[]
 
   @@index([organizationId, locationId, date])
+  @@index([organizationId, date])
 }
 
 model SaleItem {
@@ -737,6 +754,7 @@ model Production {
   recipe       Recipe       @relation(fields: [recipeId], references: [id], onDelete: Restrict)
 
   @@index([organizationId, locationId, date])
+  @@index([organizationId, date])
 }
 
 model WasteEntry {
@@ -759,6 +777,7 @@ model WasteEntry {
   ingredient   Ingredient   @relation(fields: [ingredientId], references: [id], onDelete: Restrict)
 
   @@index([organizationId, locationId, date])
+  @@index([organizationId, date])
 }
 
 // ============================================================================
@@ -796,6 +815,8 @@ model Document {
   error  String?
   jobId  String?
 
+  fingerprint String?
+
   uploadedById String?
 
   createdAt DateTime @default(now())
@@ -807,6 +828,9 @@ model Document {
 
   @@index([organizationId, locationId, createdAt])
   @@index([organizationId, status])
+  @@index([organizationId, fingerprint])
+  @@index([status, updatedAt])
+  @@index([updatedAt, id])
 }
 
 model Extraction {
@@ -816,6 +840,12 @@ model Extraction {
 
   payload    Json
   confidence Float?
+
+  model         String?
+  promptVersion String?
+  inputTokens   Int?
+  outputTokens  Int?
+  reusedFrom    String?
 
   createdAt DateTime @default(now())
 
@@ -851,6 +881,10 @@ model VendorProduct {
   name     String
   sku      String?
   isActive Boolean @default(true)
+
+  packName String?
+  packSize Decimal? @db.Decimal(12, 3)
+  packUnit String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -909,6 +943,8 @@ model BillingEvent {
 enum PurchaseDraftStatus {
   draft
   approved
+  delivered
+  cancelled
 }
 
 model PurchaseDraft {
@@ -922,9 +958,14 @@ model PurchaseDraft {
   days    Int
   horizon Int
 
+  expectedOn DateTime? @db.Date
+
   createdById  String?
   approvedById String?
   approvedAt   DateTime?
+  closedById   String?
+  deliveredAt  DateTime?
+  cancelledAt  DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -948,12 +989,93 @@ model PurchaseDraftLine {
   unitPrice Decimal? @db.Decimal(12, 4)
   suggested Decimal  @default(0) @db.Decimal(12, 3)
   onHand    Decimal  @default(0) @db.Decimal(12, 3)
+  received  Decimal  @default(0) @db.Decimal(12, 3)
+
+  productName String?
+  sku         String?
+  packName    String?
+  packSize    Decimal? @db.Decimal(12, 3)
 
   draft      PurchaseDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
   ingredient Ingredient    @relation(fields: [ingredientId], references: [id], onDelete: Restrict)
 
   @@unique([draftId, ingredientId])
   @@index([ingredientId])
+}
+
+model DeliverySchedule {
+  id             String @id @default(cuid())
+  organizationId String
+  vendorId       String
+  locationId     String
+
+  // 1 is Monday, 7 is Sunday
+  weekdays   Int[]
+  everyWeeks Int      @default(1)
+  // any day of a week that has deliveries; decides which weeks count when everyWeeks is above 1
+  weekOf     DateTime @db.Date
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  vendor       Vendor       @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  location     Location     @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@unique([vendorId, locationId])
+  @@index([organizationId, locationId])
+}
+
+model DemandForecast {
+  id             String @id @default(cuid())
+  organizationId String
+  locationId     String @unique
+
+  day          DateTime @db.Date
+  days         Int
+  rows         Json
+  calculatedAt DateTime
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  location     Location     @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+}
+
+model PurchaseRejection {
+  id             String @id @default(cuid())
+  organizationId String
+  locationId     String
+  ingredientId   String
+
+  until       DateTime @db.Date
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  location     Location     @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient   @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+
+  @@unique([locationId, ingredientId])
+  @@index([organizationId])
+  @@index([ingredientId])
+}
+
+// ============================================================================
+// Measurement unit: a unit an organization names beyond the built-in catalogue
+// ============================================================================
+
+model MeasurementUnit {
+  id             String @id @default(cuid())
+  organizationId String
+  code           String
+  label          String
+
+  createdAt DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, code])
 }
 
 // ============================================================================

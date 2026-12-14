@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import {
   signIn,
   ACCOUNTS,
@@ -8,6 +9,7 @@ import {
   settled,
   apiGet,
   apiUrl,
+  pickOption,
 } from '../helpers'
 
 test.describe('Ingredient mapping', () => {
@@ -49,18 +51,71 @@ test.describe('Ingredient mapping', () => {
     await expect(row.getByText('Unmapped')).toBeVisible()
     await expect(row.locator('td').nth(1)).toHaveText('1')
 
-    await row.locator('select').selectOption({ label: 'Unsalted Butter' })
+    await pickOption(row.getByRole('combobox', { name: 'Reads as' }), 'Unsalted Butter')
     await expectToast(page, /Unsalted Butter/)
 
     await page.reload()
     await settled(page)
     await expect(row.getByText('Unmapped')).toHaveCount(0)
-    await expect(row.locator('select')).not.toHaveValue('')
+    await expect(row.getByRole('combobox', { name: 'Reads as' })).not.toHaveValue('')
 
     await row.getByRole('button', { name: 'Remove' }).click()
     await dialog(page).getByRole('button', { name: 'Remove' }).click()
     await expectToast(page, /removed/i)
     await expect(row).toHaveCount(0)
+  })
+
+  test('a name no ingredient answers to is added from the review and mapped at once', async ({
+    page,
+  }) => {
+    await signIn(page, ACCOUNTS.owner)
+    await workAtFirstLocation(page)
+    await page.goto('/documents')
+    await settled(page)
+    await page.getByLabel('Document type').selectOption('recipe')
+
+    const stamp = Date.now()
+    const fileName = `quail-${stamp}.json`
+    const rawName = `Quail Meat ${stamp}`
+    const recipe = `UI Quail Pancakes ${stamp}`
+    await page.locator('input[type="file"]').setInputFiles({
+      name: fileName,
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          kind: 'recipe',
+          name: recipe,
+          items: [{ rawName, quantity: 200, unit: 'g' }],
+        })
+      ),
+    })
+    const document = page.locator('tbody tr').filter({ hasText: fileName })
+    await expect(document.getByText('Requires Review')).toBeVisible({ timeout: 20000 })
+    await document.getByRole('button', { name: 'Review' }).click()
+
+    const review = dialog(page)
+    await review.getByRole('button', { name: `New ingredient for ${rawName}` }).click()
+    const adding = dialog(page).last()
+    await expect(adding.getByLabel('Name')).toHaveValue(rawName)
+    await adding.getByLabel('Cost per unit').fill('30')
+    await adding.getByRole('button', { name: 'Add and use' }).click()
+    await expectToast(page, /mapped/i)
+    await expect(dialog(page)).toHaveCount(1)
+    await expect(
+      review.getByRole('heading', { name: 'Names that reach no ingredient' })
+    ).toHaveCount(0)
+
+    await review.getByRole('button', { name: /Confirm/ }).click()
+    await expectToast(page, /applied|confirmed/i)
+
+    const recipes = await apiGet<{ id: string; name: string; cost: number }[]>(page, '/api/recipes')
+    const made = recipes.find((r) => r.name === recipe)
+    expect(made, 'the recipe is made').toBeTruthy()
+    expect(Number(made!.cost)).toBeCloseTo(6, 2)
+    const ingredients = await apiGet<{ id: string; name: string }[]>(page, '/api/ingredients')
+    const added = ingredients.find((i) => i.name === rawName)
+    await page.request.delete(apiUrl(`/api/recipes/${made!.id}`))
+    await page.request.delete(apiUrl(`/api/ingredients/${added!.id}`))
   })
 
   test('a name can be recorded before any document carries it', async ({ page }) => {
@@ -72,7 +127,7 @@ test.describe('Ingredient mapping', () => {
     const rawName = `Known Wording ${Date.now()}`
     await page.getByRole('button', { name: '+ Add Name' }).first().click()
     await dialog(page).getByLabel('Name on documents').fill(rawName)
-    await dialog(page).getByLabel('Reads as').selectOption({ label: 'All-Purpose Flour' })
+    await pickOption(dialog(page).getByRole('combobox', { name: 'Reads as' }), 'All-Purpose Flour')
     await dialog(page).getByRole('button', { name: 'Save' }).click()
     await expectToast(page, /added/i)
 
@@ -100,7 +155,7 @@ test.describe('Ingredient mapping', () => {
     await settled(page)
     await page.getByRole('button', { name: '+ Add Name' }).first().click()
     await dialog(page).getByLabel('Name on documents').fill(rawName)
-    await dialog(page).getByLabel('Reads as').selectOption({ label: target.name })
+    await pickOption(dialog(page).getByRole('combobox', { name: 'Reads as' }), target.name)
     await dialog(page).getByRole('button', { name: 'Save' }).click()
     await expectToast(page, /added/i)
 
@@ -114,7 +169,9 @@ test.describe('Ingredient mapping', () => {
       await page.reload()
       await settled(page)
       await expect(row.getByText('Unmapped')).toHaveCount(0)
-      await expect(row.locator('select')).toHaveValue(target.id)
+      await expect(row.getByRole('combobox', { name: 'Reads as' })).toHaveValue(
+        `${target.name} (archived)`
+      )
     } finally {
       await page.request.patch(apiUrl(`/api/ingredients/${target.id}`), {
         data: { isActive: true },

@@ -15,6 +15,7 @@ import {
   Skeleton,
   SkeletonKpiRow,
   Icon,
+  QueryError,
 } from '@/components/ui'
 import { formatChange, formatDayShort, formatMoneyCompact, formatPercent } from '@/lib/utils/format'
 import { aboveTarget } from '@/lib/utils/money'
@@ -75,9 +76,29 @@ function StatInline({
 }
 
 export default function DashboardView() {
-  const { data: kpis } = useQuery(queries.dashboardKpis())
-  const { data: kpiTrends } = useQuery(queries.dashboardTrends())
-  const { data: currentUser } = useQuery(queries.orgCurrent())
+  const {
+    data: kpis,
+    isLoading: kpisLoading,
+    isFetched: kpisFetched,
+    isError: kpisFailed,
+    error: kpisError,
+    refetch: refetchKpis,
+  } = useQuery(queries.dashboardKpis())
+  const {
+    data: kpiTrends,
+    isLoading: trendsLoading,
+    isFetched: trendsFetched,
+    isError: trendsFailed,
+    error: trendsError,
+    refetch: refetchTrends,
+  } = useQuery(queries.dashboardTrends())
+  const {
+    data: currentUser,
+    isFetched: userFetched,
+    isError: userFailed,
+    error: userError,
+    refetch: refetchUser,
+  } = useQuery(queries.orgCurrent())
   const { data: ingredients = [] } = useQuery(queries.ingredients())
   const { data: recipes = [] } = useQuery(queries.recipes())
   const { data: menuItems = [] } = useQuery(queries.menuItems())
@@ -87,7 +108,7 @@ export default function DashboardView() {
   const { data: locations = [] } = useQuery(queries.locations())
   const { can } = useCurrentUser()
 
-  if (!kpis || !kpiTrends || !currentUser) {
+  if (!kpisFetched || !trendsFetched || !userFetched) {
     return (
       <>
         <SkeletonKpiRow />
@@ -112,8 +133,8 @@ export default function DashboardView() {
 
   const activeId = getActiveLocationId()
   const activeLocation = activeId
-    ? (locations.find((l) => l.id === activeId)?.name ?? currentUser.organization)
-    : currentUser.organization
+    ? (locations.find((l) => l.id === activeId)?.name ?? currentUser?.organization)
+    : currentUser?.organization
 
   const delta = (series: number[]) => {
     const [prev, last] = [series.at(-2) ?? 0, series.at(-1) ?? 0]
@@ -132,143 +153,172 @@ export default function DashboardView() {
     return first > 0 ? ((second - first) / first) * 100 : undefined
   })()
 
-  const revenueDelta = kpis.todayRevenue > 0 ? delta(kpiTrends.revenue) : undefined
-  const profitDelta = kpis.todayProfit !== 0 ? delta(kpiTrends.profit) : undefined
-  const foodCostDelta = delta(kpiTrends.foodCost)
+  const revenueDelta =
+    kpis && kpiTrends && kpis.todayRevenue > 0 ? delta(kpiTrends.revenue) : undefined
+  const profitDelta =
+    kpis && kpiTrends && kpis.todayProfit !== 0 ? delta(kpiTrends.profit) : undefined
+  const foodCostDelta = kpiTrends ? delta(kpiTrends.foodCost) : undefined
 
   return (
     <>
-      <div className="hero-dawn relative mb-8 flex flex-wrap items-end justify-between gap-4 overflow-hidden rounded-2xl p-6 shadow-sm ring-1 ring-border sm:p-7">
-        <span
-          className="blob -top-14 right-24 size-48 bg-primary-200/50 dark:bg-primary-900/30"
-          aria-hidden
-        />
-        <span
-          className="blob -right-10 -bottom-20 size-56 bg-info-100/60 dark:bg-info-900/20"
-          aria-hidden
-        />
-        <span
-          className="blob -bottom-16 left-1/3 size-40 bg-danger-50 dark:bg-danger-900/10"
-          aria-hidden
-        />
-        <div className="relative">
-          <p className="flex items-center gap-1.5 text-[13px] font-medium text-text-muted">
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              className="size-4 text-warning-600"
-              aria-hidden
-            >
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
-            </svg>
-            <span suppressHydrationWarning>{today}</span>
-            <span aria-hidden>·</span>
-            <span suppressHydrationWarning>{activeLocation}</span>
-          </p>
-          <h1
-            className="mt-1.5 text-2xl font-bold tracking-tight md:text-[27px] md:leading-9"
-            suppressHydrationWarning
-          >
-            {greeting}, {currentUser.name.split(' ')[0]}
-          </h1>
-          <p className="mt-1 text-sm text-text-muted">
-            Here&apos;s what&apos;s happening in your kitchen today.
-          </p>
-        </div>
-        <div className="relative flex flex-wrap items-center gap-2">
-          {can('staff') && (
-            <Link
-              href="/documents"
-              className="inline-flex h-10 items-center gap-2 rounded-lg border border-border-strong bg-surface px-4 text-sm font-semibold text-text shadow-xs transition-colors hover:border-ink-600 hover:bg-surface-subtle"
-            >
+      {userFailed ? (
+        <Card className="mb-8">
+          <QueryError
+            title="Your account details could not be loaded."
+            error={userError}
+            onRetry={refetchUser}
+          />
+        </Card>
+      ) : currentUser ? (
+        <div className="hero-dawn relative mb-8 flex flex-wrap items-end justify-between gap-4 overflow-hidden rounded-2xl p-6 shadow-sm ring-1 ring-border sm:p-7">
+          <span
+            className="blob -top-14 right-24 size-48 bg-primary-200/50 dark:bg-primary-900/30"
+            aria-hidden
+          />
+          <span
+            className="blob -right-10 -bottom-20 size-56 bg-info-100/60 dark:bg-info-900/20"
+            aria-hidden
+          />
+          <span
+            className="blob -bottom-16 left-1/3 size-40 bg-danger-50 dark:bg-danger-900/10"
+            aria-hidden
+          />
+          <div className="relative">
+            <p className="flex items-center gap-1.5 text-[13px] font-medium text-text-muted">
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="1.8"
+                strokeWidth="1.7"
                 strokeLinecap="round"
-                strokeLinejoin="round"
-                className="size-4"
+                className="size-4 text-warning-600"
                 aria-hidden
               >
-                <path d="M12 15V3m0 0 4 4m-4-4L8 7M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
               </svg>
-              Upload invoice
-            </Link>
-          )}
-          {can('staff') && (
-            <Link
-              href="/recipes/new"
-              className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary-600 px-4 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-primary-700"
+              <span suppressHydrationWarning>{today}</span>
+              <span aria-hidden>·</span>
+              <span suppressHydrationWarning>{activeLocation}</span>
+            </p>
+            <h1
+              className="mt-1.5 text-2xl font-bold tracking-tight md:text-[27px] md:leading-9"
+              suppressHydrationWarning
             >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                className="size-4"
-                aria-hidden
+              {greeting}, {currentUser.name.split(' ')[0]}
+            </h1>
+            <p className="mt-1 text-sm text-text-muted">
+              Here&apos;s what&apos;s happening in your kitchen today.
+            </p>
+          </div>
+          <div className="relative flex flex-wrap items-center gap-2">
+            {can('staff') && (
+              <Link
+                href="/documents"
+                className="inline-flex h-10 items-center gap-2 rounded-lg border border-border-strong bg-surface px-4 text-sm font-semibold text-text shadow-xs transition-colors hover:border-ink-600 hover:bg-surface-subtle"
               >
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-              New Recipe
-            </Link>
-          )}
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-4"
+                  aria-hidden
+                >
+                  <path d="M12 15V3m0 0 4 4m-4-4L8 7M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                </svg>
+                Upload invoice
+              </Link>
+            )}
+            {can('staff') && (
+              <Link
+                href="/recipes/new"
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary-600 px-4 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-primary-700"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  className="size-4"
+                  aria-hidden
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                New Recipe
+              </Link>
+            )}
+          </div>
         </div>
-      </div>
+      ) : (
+        <Skeleton className="mb-8 h-36 rounded-2xl" />
+      )}
 
       <section className="mb-6">
         <h2 className="section-title mb-4 text-base font-semibold">Today&apos;s Performance</h2>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <KpiCard
-            label="Today's Revenue"
-            value={<CountUp value={kpis.todayRevenue} format="money" />}
-            tone="primary"
-            icon={<Icon name="dollar" className="size-5" />}
-            delta={revenueDelta}
-            trend={kpiTrends.revenue}
-            trendLive
-            className="rise"
-            style={{ '--i': 0 } as React.CSSProperties}
-          />
-          <KpiCard
-            label="Today's Profit"
-            value={<CountUp value={kpis.todayProfit} format="money" />}
-            tone="primary"
-            icon={<Icon name="trend" className="size-5" />}
-            delta={profitDelta}
-            trend={kpiTrends.profit}
-            className="rise"
-            style={{ '--i': 1 } as React.CSSProperties}
-          />
-          <KpiCard
-            label="Food Cost % · 30 days"
-            value={<CountUp value={kpis.foodCostPct} format="percent" />}
-            hint={`target ${formatPercent(kpis.foodCostTarget, 0)}`}
-            tone={aboveTarget(kpis.foodCostPct, kpis.foodCostTarget) ? 'warning' : 'success'}
-            icon={<Icon name="chart" className="size-5" />}
-            delta={
-              foodCostDelta && { ...foodCostDelta, negative: foodCostDelta.direction === 'up' }
-            }
-            trend={kpiTrends.foodCost}
-            className="rise"
-            style={{ '--i': 2 } as React.CSSProperties}
-          />
-          <KpiCard
-            label="Low Stock Alerts"
-            value={kpis.lowStockCount}
-            hint="items below reorder level"
-            tone={kpis.lowStockCount > 0 ? 'danger' : 'slate'}
-            icon={<Icon name="alert" className="size-5" />}
-            className="rise"
-            style={{ '--i': 3 } as React.CSSProperties}
-          />
-        </div>
+        {kpisLoading || trendsLoading ? (
+          <SkeletonKpiRow />
+        ) : kpisFailed || trendsFailed ? (
+          <Card>
+            <QueryError
+              title="Today's performance could not be loaded."
+              error={kpisFailed ? kpisError : trendsError}
+              onRetry={() => Promise.all([refetchKpis(), refetchTrends()])}
+            />
+          </Card>
+        ) : (
+          kpis &&
+          kpiTrends && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <KpiCard
+                label="Today's Revenue"
+                value={<CountUp value={kpis.todayRevenue} format="money" />}
+                tone="primary"
+                icon={<Icon name="dollar" className="size-5" />}
+                delta={revenueDelta}
+                trend={kpiTrends.revenue}
+                trendLive
+                className="rise"
+                style={{ '--i': 0 } as React.CSSProperties}
+              />
+              <KpiCard
+                label="Today's Profit"
+                value={<CountUp value={kpis.todayProfit} format="money" />}
+                tone="primary"
+                icon={<Icon name="trend" className="size-5" />}
+                delta={profitDelta}
+                trend={kpiTrends.profit}
+                className="rise"
+                style={{ '--i': 1 } as React.CSSProperties}
+              />
+              <KpiCard
+                label="Food Cost % · 30 days"
+                value={<CountUp value={kpis.foodCostPct} format="percent" />}
+                hint={`target ${formatPercent(kpis.foodCostTarget, 0)}`}
+                tone={aboveTarget(kpis.foodCostPct, kpis.foodCostTarget) ? 'warning' : 'success'}
+                icon={<Icon name="chart" className="size-5" />}
+                delta={
+                  foodCostDelta && { ...foodCostDelta, negative: foodCostDelta.direction === 'up' }
+                }
+                trend={kpiTrends.foodCost}
+                className="rise"
+                style={{ '--i': 2 } as React.CSSProperties}
+              />
+              <KpiCard
+                label="Low Stock Alerts"
+                value={kpis.lowStockCount}
+                hint="items below reorder level"
+                tone={kpis.lowStockCount > 0 ? 'danger' : 'slate'}
+                icon={<Icon name="alert" className="size-5" />}
+                className="rise"
+                style={{ '--i': 3 } as React.CSSProperties}
+              />
+            </div>
+          )
+        )}
       </section>
 
       <section className="mb-6">
@@ -295,7 +345,7 @@ export default function DashboardView() {
           <StatInline
             icon={<Icon name="clock" className="size-5" strokeWidth={1.6} />}
             box="bg-primary-100 text-primary-800 dark:bg-primary-900/40 dark:text-primary-200"
-            value={kpis.recentRecipe ?? '—'}
+            value={kpis?.recentRecipe ?? '—'}
             label="Recently updated"
             valueClass="text-[15px]"
           />

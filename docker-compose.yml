@@ -1,6 +1,7 @@
 # Nexus — local development infrastructure.
 # `docker compose up -d` → Postgres :5432, Redis :6379
 # Redis carries the document-processing queue; nothing else uses it.
+# Ports are published on 127.0.0.1 only: the passwords below are development ones.
 # `docker compose --profile s3 up -d` adds MinIO :9000 (console :9001), an
 # S3-compatible store for STORAGE_PROVIDER=s3 without an AWS account:
 #   STORAGE_PROVIDER=s3 S3_BUCKET=nexus-documents S3_ENDPOINT=http://localhost:9000
@@ -14,7 +15,7 @@ services:
       POSTGRES_PASSWORD: nexus_dev # dev only; production uses environment secrets
       POSTGRES_DB: nexus
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -27,7 +28,7 @@ services:
     image: redis:7-alpine
     container_name: nexus-redis
     ports:
-      - '6379:6379'
+      - '127.0.0.1:6379:6379'
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
@@ -43,8 +44,8 @@ services:
       MINIO_ROOT_USER: nexus
       MINIO_ROOT_PASSWORD: nexus_dev_s3 # dev only
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - '127.0.0.1:9000:9000'
+      - '127.0.0.1:9001:9001'
     volumes:
       - miniodata:/data
 

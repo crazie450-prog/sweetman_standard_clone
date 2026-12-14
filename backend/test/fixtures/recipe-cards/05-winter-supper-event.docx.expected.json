@@ -1,0 +1,81 @@
+{
+  "recipes": [
+    {
+      "name": "Glazed Pork Belly",
+      "items": [
+        {
+          "rawName": "Pork Belly, skin on",
+          "quantity": 6,
+          "unit": "lb"
+        }
+      ],
+      "subRecipes": [
+        {
+          "name": "Soy Honey Glaze",
+          "items": [
+            {
+              "rawName": "Soy Sauce",
+              "quantity": 1,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Honey",
+              "quantity": 2,
+              "unit": "tbsp"
+            },
+            {
+              "rawName": "Kosher Salt",
+              "quantity": 1,
+              "unit": "tsp"
+            }
+          ]
+        },
+        {
+          "name": "Pickled Radish",
+          "items": [
+            {
+              "rawName": "Radishes",
+              "quantity": 2,
+              "unit": "bunch"
+            },
+            {
+              "rawName": "Rice Vinegar",
+              "quantity": 1,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Sugar",
+              "quantity": 0.3333333333333333,
+              "unit": "cup"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Braised Greens",
+      "items": [
+        {
+          "rawName": "Collards",
+          "quantity": 10,
+          "unit": "lb"
+        },
+        {
+          "rawName": "Kale",
+          "quantity": 10,
+          "unit": "lb"
+        },
+        {
+          "rawName": "Smoked Ham Hocks",
+          "quantity": 2,
+          "unit": "ea"
+        },
+        {
+          "rawName": "Chicken Stock",
+          "quantity": 1,
+          "unit": "qt"
+        }
+      ]
+    }
+  ]
+}

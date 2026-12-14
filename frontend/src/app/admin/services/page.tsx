@@ -1,7 +1,18 @@
 'use client'
 
 import { useQuery } from '@tanstack/react-query'
-import { Badge, PageHeader, Table, TableEmpty, TBody, TD, TH, THead, TR } from '@/components/ui'
+import {
+  Badge,
+  PageHeader,
+  QueryErrorRow,
+  Table,
+  TableEmpty,
+  TBody,
+  TD,
+  TH,
+  THead,
+  TR,
+} from '@/components/ui'
 import type { IntegrationService } from '@/lib/api/types'
 import { queries } from '@/lib/api/queries'
 
@@ -26,7 +37,7 @@ const PROVIDER_LABEL: Record<string, string> = {
 }
 
 export default function AdminServicesPage() {
-  const { data, isLoading } = useQuery(queries.adminIntegrations())
+  const { data, isLoading, isLoadingError, error, refetch } = useQuery(queries.adminIntegrations())
 
   return (
     <>
@@ -50,6 +61,14 @@ export default function AdminServicesPage() {
         </THead>
         <TBody>
           {isLoading && <TableEmpty colSpan={4}>Loading services…</TableEmpty>}
+          {isLoadingError && (
+            <QueryErrorRow
+              colSpan={4}
+              title="The services could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
+          )}
           {data?.services.map((s) => (
             <TR key={s.service}>
               <TD className="font-medium">{SERVICE_LABEL[s.service]}</TD>

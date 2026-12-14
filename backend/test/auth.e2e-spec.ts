@@ -7,6 +7,11 @@ import { AppModule } from '../src/app.module'
 import { configureApp } from '../src/app-setup'
 import { PrismaService } from '../src/prisma/prisma.service'
 import { configWith } from './config'
+import { invitationKey } from '../src/invitations/invitation-key'
+
+/** The token of the link the API hands back when no email goes out. */
+const linkToken = (res: { body: { acceptUrl?: unknown } }) =>
+  String(res.body.acceptUrl).split('invite=')[1]
 
 jest.setTimeout(30000)
 
@@ -44,11 +49,11 @@ describe('Auth (e2e)', () => {
     http = app.getHttpServer()
     prisma = app.get(PrismaService)
 
-    await prisma.client.organization.deleteMany({ where: { name: ORG } })
+    await prisma.system.organization.deleteMany({ where: { name: ORG } })
   })
 
   afterAll(async () => {
-    await prisma.client.organization.deleteMany({ where: { name: ORG } })
+    await prisma.system.organization.deleteMany({ where: { name: ORG } })
     await app.close()
   })
 
@@ -84,7 +89,7 @@ describe('Auth (e2e)', () => {
     const NAMELESS = '& & &'
     const twins = [1, 2].map((n) => `e2e-twin-${n}@test.nexus`)
     const clear = () =>
-      prisma.client.organization.deleteMany({ where: { name: { in: [TWIN, NAMELESS] } } })
+      prisma.system.organization.deleteMany({ where: { name: { in: [TWIN, NAMELESS] } } })
 
     beforeAll(clear)
     afterAll(clear)
@@ -104,7 +109,7 @@ describe('Auth (e2e)', () => {
         [201, undefined],
         [201, undefined],
       ])
-      const orgs = await prisma.client.organization.findMany({ where: { name } })
+      const orgs = await prisma.system.organization.findMany({ where: { name } })
       expect(new Set(orgs.map((o) => o.slug)).size).toBe(2)
     })
 
@@ -116,7 +121,7 @@ describe('Auth (e2e)', () => {
         'EMAIL_ALREADY_REGISTERED',
       )
       expect(
-        await prisma.client.organization.count({ where: { name: { in: [TWIN, NAMELESS] } } }),
+        await prisma.system.organization.count({ where: { name: { in: [TWIN, NAMELESS] } } }),
       ).toBe(1)
     })
   })
@@ -139,8 +144,8 @@ describe('Auth (e2e)', () => {
       .set('Cookie', cookieHeader(authCookies))
       .expect(200)
     const rotated = cookiesOf(first)
-    const user = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
-    await prisma.client.userSession.updateMany({
+    const user = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    await prisma.system.userSession.updateMany({
       where: { userId: user.id },
       data: { lastUsedAt: new Date(Date.now() - 31_000) },
     })
@@ -192,8 +197,8 @@ describe('Auth (e2e)', () => {
         .expect(200),
     )
 
-    const user = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
-    const sessions = await prisma.client.userSession.findMany({ where: { userId: user.id } })
+    const user = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    const sessions = await prisma.system.userSession.findMany({ where: { userId: user.id } })
     expect(sessions.length).toBeGreaterThanOrEqual(2)
     expect(sessions.map((s) => s.userAgent)).toEqual(
       expect.arrayContaining(['Nexus/phone', 'Nexus/laptop']),
@@ -238,10 +243,10 @@ describe('Auth (e2e)', () => {
       .expect(200)
 
     await request(http).get('/api/auth/refresh').set('Cookie', cookieHeader(second)).expect(401)
-    const user = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
-    expect(await prisma.client.userSession.count({ where: { userId: user.id } })).toBe(1)
+    const user = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    expect(await prisma.system.userSession.count({ where: { userId: user.id } })).toBe(1)
     await request(http).get('/api/auth/refresh').set('Cookie', cookieHeader(first)).expect(200)
-    await prisma.client.userSession.deleteMany({ where: { userId: user.id } })
+    await prisma.system.userSession.deleteMany({ where: { userId: user.id } })
 
     const back = cookiesOf(
       await request(http)
@@ -267,14 +272,14 @@ describe('Auth (e2e)', () => {
       .post('/api/auth/login')
       .send({ email: EMAIL, password: PASSWORD })
       .expect(200)
-    const user = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
-    await prisma.client.$executeRawUnsafe(`
+    const user = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    await prisma.system.$executeRawUnsafe(`
       CREATE OR REPLACE FUNCTION e2e_refuse_logout() RETURNS trigger AS $$
       BEGIN
         IF OLD."userId" = '${user.id}' THEN RAISE EXCEPTION 'e2e refuses the logout'; END IF;
         RETURN OLD;
       END $$ LANGUAGE plpgsql`)
-    await prisma.client.$executeRawUnsafe(
+    await prisma.system.$executeRawUnsafe(
       `CREATE TRIGGER e2e_refuse_logout BEFORE DELETE ON "UserSession" FOR EACH ROW EXECUTE FUNCTION e2e_refuse_logout()`,
     )
     try {
@@ -284,10 +289,10 @@ describe('Auth (e2e)', () => {
         .send({ currentPassword: PASSWORD, newPassword: 'Nexus_dev3' })
       expect(res.status).toBeGreaterThanOrEqual(400)
     } finally {
-      await prisma.client.$executeRawUnsafe(
+      await prisma.system.$executeRawUnsafe(
         'DROP TRIGGER IF EXISTS e2e_refuse_logout ON "UserSession"',
       )
-      await prisma.client.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_refuse_logout()')
+      await prisma.system.$executeRawUnsafe('DROP FUNCTION IF EXISTS e2e_refuse_logout()')
     }
     const still = await request(http)
       .post('/api/auth/login')
@@ -305,7 +310,7 @@ describe('Auth (e2e)', () => {
         .send({ currentPassword: 'Nexus_dev3', newPassword: PASSWORD })
         .expect(200)
     }
-    await prisma.client.userSession.deleteMany({ where: { userId: user.id } })
+    await prisma.system.userSession.deleteMany({ where: { userId: user.id } })
     expect(still.status).toBe(200)
   })
 
@@ -335,7 +340,7 @@ describe('Auth (e2e)', () => {
       .expect(423)
     expect(locked.body.error.message).toMatch(/locked/i)
 
-    await prisma.client.user.update({
+    await prisma.system.user.update({
       where: { email: EMAIL },
       data: { lockoutUntil: new Date(Date.now() - 60 * 1000) },
     })
@@ -343,7 +348,7 @@ describe('Auth (e2e)', () => {
       .post('/api/auth/login')
       .send({ email: EMAIL, password: 'wrong-password' })
       .expect(401)
-    const afterExpiry = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    const afterExpiry = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
     expect(afterExpiry.failedLoginAttempts).toBe(1)
     expect(afterExpiry.lockoutUntil).toBeNull()
 
@@ -356,12 +361,12 @@ describe('Auth (e2e)', () => {
 
   test('forgot then reset: the new password works and the old refresh is revoked', async () => {
     await request(http).post('/api/auth/forgot-password').send({ email: EMAIL }).expect(200)
-    const user = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
+    const user = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
     expect(user.passwordResetToken).toBeTruthy()
 
     const rawToken = 'e2e-reset-token-known'
     const { createHash } = await import('node:crypto')
-    await prisma.client.user.update({
+    await prisma.system.user.update({
       where: { email: EMAIL },
       data: { passwordResetToken: createHash('sha256').update(rawToken).digest('hex') },
     })
@@ -407,7 +412,7 @@ describe('Auth (e2e)', () => {
 
     test('a reset token is spent by the first use', async () => {
       const raw = 'e2e-single-use-token'
-      await prisma.client.user.update({
+      await prisma.system.user.update({
         where: { email: EMAIL },
         data: {
           passwordResetToken: await hashOf(raw),
@@ -444,11 +449,11 @@ describe('Auth (e2e)', () => {
     const GUESS_EMAIL = 'e2e-guess@test.nexus'
 
     afterAll(async () => {
-      await prisma.client.organization.deleteMany({ where: { name: GUESS_ORG } })
+      await prisma.system.organization.deleteMany({ where: { name: GUESS_ORG } })
     })
 
     test('wrong current passwords lock the account as wrong sign-ins do', async () => {
-      await prisma.client.organization.deleteMany({ where: { name: GUESS_ORG } })
+      await prisma.system.organization.deleteMany({ where: { name: GUESS_ORG } })
       const registered = await request(http)
         .post('/api/auth/register')
         .send({
@@ -483,7 +488,7 @@ describe('Auth (e2e)', () => {
         .post('/api/auth/login')
         .send({ email: GUESS_EMAIL, password: PASSWORD })
         .expect(423)
-      const user = await prisma.client.user.findUniqueOrThrow({ where: { email: GUESS_EMAIL } })
+      const user = await prisma.system.user.findUniqueOrThrow({ where: { email: GUESS_EMAIL } })
       expect(await argon2.verify(user.hashedPassword, PASSWORD)).toBe(true)
     })
   })
@@ -503,7 +508,7 @@ describe('Auth (e2e)', () => {
         .set('Cookie', cookieHeader(authCookies))
         .send({ role: 'admin' })
         .expect(400)
-      const after = await prisma.client.user.findUniqueOrThrow({ where: { email: EMAIL } })
+      const after = await prisma.system.user.findUniqueOrThrow({ where: { email: EMAIL } })
       expect(after.role).toBe('owner')
     })
 
@@ -580,15 +585,19 @@ describe('Auth (e2e)', () => {
     let inviteToken = ''
 
     test('create: an owner invites a staff member', async () => {
-      await request(http)
+      const res = await request(http)
         .post('/api/invitations')
         .set('Cookie', cookieHeader(authCookies))
         .send({ email: INVITEE, role: 'staff' })
         .expect(201)
-      const inv = await prisma.client.invitation.findFirst({
+      inviteToken = linkToken(res)
+      const inv = await prisma.system.invitation.findFirst({
         where: { email: INVITEE, status: 'pending' },
       })
-      inviteToken = inv!.token
+      // the database keeps only the link's hash, like a reset token: a copy of it joins nobody
+      expect(inv!.token).toBe(invitationKey(inviteToken))
+      expect(inv!.token).not.toBe(inviteToken)
+      await request(http).get(`/api/invitations/${inv!.token}`).expect(404)
     })
 
     test('without a mail provider the API says so and hands back the link', async () => {
@@ -608,6 +617,36 @@ describe('Auth (e2e)', () => {
         .delete(`/api/invitations/${res.body.id}`)
         .set('Cookie', cookieHeader(authCookies))
         .expect(200)
+    })
+
+    test('an invitation that has expired gives way to a new one for the same email', async () => {
+      const email = `e2e-lapsed-${Date.now()}@test.nexus`
+      const first = await request(http)
+        .post('/api/invitations')
+        .set('Cookie', cookieHeader(authCookies))
+        .send({ email, role: 'staff' })
+        .expect(201)
+      await prisma.system.invitation.update({
+        where: { id: first.body.id },
+        data: { expiresAt: new Date(Date.now() - 60_000) },
+      })
+      try {
+        const again = await request(http)
+          .post('/api/invitations')
+          .set('Cookie', cookieHeader(authCookies))
+          .send({ email, role: 'manager' })
+        expect(again.status).toBe(201)
+        const rows = await prisma.system.invitation.findMany({
+          where: { email },
+          orderBy: { createdAt: 'asc' },
+        })
+        expect(rows.map((r) => [r.status, r.role])).toEqual([
+          ['expired', 'staff'],
+          ['pending', 'manager'],
+        ])
+      } finally {
+        await prisma.system.invitation.deleteMany({ where: { email } })
+      }
     })
 
     test("the team list is a manager's, as the screen already is", async () => {
@@ -640,7 +679,7 @@ describe('Auth (e2e)', () => {
         .send({ email: EXPIRED, role: 'staff' })
         .expect(201)
       try {
-        await prisma.client.invitation.update({
+        await prisma.system.invitation.update({
           where: { id: created.body.id },
           data: { expiresAt: new Date(Date.now() - 60_000) },
         })
@@ -650,7 +689,7 @@ describe('Auth (e2e)', () => {
         )
         expect(row?.status).toBe('expired')
       } finally {
-        await prisma.client.invitation.delete({ where: { id: created.body.id } })
+        await prisma.system.invitation.delete({ where: { id: created.body.id } })
       }
     })
 
@@ -667,7 +706,7 @@ describe('Auth (e2e)', () => {
     })
 
     test('resend: issues a new token and retires the previous one', async () => {
-      const before = await prisma.client.invitation.findFirstOrThrow({
+      const before = await prisma.system.invitation.findFirstOrThrow({
         where: { email: INVITEE, status: 'pending' },
       })
       const res = await request(http)
@@ -676,13 +715,15 @@ describe('Auth (e2e)', () => {
         .expect(200)
       expect(res.body.email).toBe(INVITEE)
 
-      const after = await prisma.client.invitation.findUniqueOrThrow({ where: { id: before.id } })
+      const after = await prisma.system.invitation.findUniqueOrThrow({ where: { id: before.id } })
       expect(after.token).not.toBe(before.token)
       expect(after.expiresAt.getTime()).toBeGreaterThan(before.expiresAt.getTime())
 
-      await request(http).get(`/api/invitations/${before.token}`).expect(404)
-      await request(http).get(`/api/invitations/${after.token}`).expect(200)
-      inviteToken = after.token
+      const fresh = linkToken(res)
+      expect(after.token).toBe(invitationKey(fresh))
+      await request(http).get(`/api/invitations/${inviteToken}`).expect(404)
+      await request(http).get(`/api/invitations/${fresh}`).expect(200)
+      inviteToken = fresh
     })
 
     test('accept: creates the user and signs them in', async () => {
@@ -721,7 +762,7 @@ describe('Auth (e2e)', () => {
     let memberCookies: string[] = []
 
     beforeAll(async () => {
-      const member = await prisma.client.user.findUniqueOrThrow({ where: { email: MEMBER } })
+      const member = await prisma.system.user.findUniqueOrThrow({ where: { email: MEMBER } })
       memberId = member.id
       const signedIn = await request(http)
         .post('/api/auth/login')
@@ -786,22 +827,19 @@ describe('Auth (e2e)', () => {
 
     test('an administrator may not issue a reset for the owner, nor for another administrator', async () => {
       const ADMIN = 'e2e-admin@test.nexus'
-      await request(http)
+      const invited = await request(http)
         .post('/api/invitations')
         .set('Cookie', cookieHeader(authCookies))
         .send({ email: ADMIN, role: 'admin' })
         .expect(201)
-      const invitation = await prisma.client.invitation.findFirstOrThrow({
-        where: { email: ADMIN, status: 'pending' },
-      })
       const joined = await request(http)
-        .post(`/api/invitations/${invitation.token}/accept`)
+        .post(`/api/invitations/${linkToken(invited)}/accept`)
         .send({ fullName: 'E2E Admin', password: 'Admin_pass1!' })
         .expect(200)
       const adminCookies = cookieHeader(cookiesOf(joined))
 
-      const owner = await prisma.client.user.findFirstOrThrow({ where: { email: EMAIL } })
-      const self = await prisma.client.user.findFirstOrThrow({ where: { email: ADMIN } })
+      const owner = await prisma.system.user.findFirstOrThrow({ where: { email: EMAIL } })
+      const self = await prisma.system.user.findFirstOrThrow({ where: { email: ADMIN } })
 
       await request(http)
         .post(`/api/users/${owner.id}/password-reset`)
@@ -819,12 +857,12 @@ describe('Auth (e2e)', () => {
     })
 
     test('a deactivated member is answered 404 rather than handed a way back in', async () => {
-      await prisma.client.user.update({ where: { id: memberId }, data: { isActive: false } })
+      await prisma.system.user.update({ where: { id: memberId }, data: { isActive: false } })
       await request(http)
         .post(`/api/users/${memberId}/password-reset`)
         .set('Cookie', cookieHeader(authCookies))
         .expect(404)
-      await prisma.client.user.update({ where: { id: memberId }, data: { isActive: true } })
+      await prisma.system.user.update({ where: { id: memberId }, data: { isActive: true } })
     })
 
     test('a reset link stops working once the password or the email changes, or the member is deactivated', async () => {
@@ -866,15 +904,15 @@ describe('Auth (e2e)', () => {
         .set('Cookie', await signIn('Changed_self1!'))
         .send({ email: MOVED, currentPassword: 'Changed_self1!' })
         .expect(200)
-      await prisma.client.user.update({ where: { id: memberId }, data: { email: MEMBER } })
+      await prisma.system.user.update({ where: { id: memberId }, data: { email: MEMBER } })
       await spent(afterEmail)
 
       const afterDeactivation = await issue()
-      await prisma.client.user.update({ where: { id: memberId }, data: { isActive: false } })
+      await prisma.system.user.update({ where: { id: memberId }, data: { isActive: false } })
       try {
         await spent(afterDeactivation)
       } finally {
-        await prisma.client.user.update({
+        await prisma.system.user.update({
           where: { id: memberId },
           data: { isActive: true, hashedPassword: await argon2.hash(NEW_PASSWORD) },
         })
@@ -887,19 +925,16 @@ describe('Auth (e2e)', () => {
     let memberId = ''
 
     beforeAll(async () => {
-      await request(http)
+      const invited = await request(http)
         .post('/api/invitations')
         .set('Cookie', cookieHeader(authCookies))
         .send({ email: RETURNING, role: 'viewer' })
         .expect(201)
-      const inv = await prisma.client.invitation.findFirstOrThrow({
-        where: { email: RETURNING, status: 'pending' },
-      })
       await request(http)
-        .post(`/api/invitations/${inv.token}/accept`)
+        .post(`/api/invitations/${linkToken(invited)}/accept`)
         .send({ fullName: 'E2E Returning', password: 'Return_pass1!' })
         .expect(200)
-      memberId = (await prisma.client.user.findUniqueOrThrow({ where: { email: RETURNING } })).id
+      memberId = (await prisma.system.user.findUniqueOrThrow({ where: { email: RETURNING } })).id
     })
 
     test('the team list keeps a deactivated member, marked inactive', async () => {
@@ -938,7 +973,7 @@ describe('Auth (e2e)', () => {
     })
 
     test('reactivating an active member changes nothing and says so', async () => {
-      await prisma.client.user.update({
+      await prisma.system.user.update({
         where: { id: memberId },
         data: { failedLoginAttempts: 3 },
       })
@@ -947,9 +982,9 @@ describe('Auth (e2e)', () => {
         .set('Cookie', cookieHeader(authCookies))
         .expect(400)
       expect(res.body.error.message).toBe('This member is already active')
-      const after = await prisma.client.user.findUniqueOrThrow({ where: { id: memberId } })
+      const after = await prisma.system.user.findUniqueOrThrow({ where: { id: memberId } })
       expect(after.failedLoginAttempts).toBe(3)
-      await prisma.client.user.update({ where: { id: memberId }, data: { failedLoginAttempts: 0 } })
+      await prisma.system.user.update({ where: { id: memberId }, data: { failedLoginAttempts: 0 } })
     })
 
     test('a member is told they are one, and another organization is not named', async () => {
@@ -967,7 +1002,7 @@ describe('Auth (e2e)', () => {
         .expect(409)
       expect(elsewhere.body.error.message).toBe('This email is already registered')
       expect(
-        await prisma.client.invitation.count({ where: { email: 'owner@bellacucina.com' } }),
+        await prisma.system.invitation.count({ where: { email: 'owner@bellacucina.com' } }),
       ).toBe(0)
     })
 
@@ -981,7 +1016,7 @@ describe('Auth (e2e)', () => {
         .set('Cookie', cookieHeader(cookiesOf(viewer)))
         .expect(403)
 
-      const stranger = await prisma.client.user.findUniqueOrThrow({
+      const stranger = await prisma.system.user.findUniqueOrThrow({
         where: { email: 'owner@bellacucina.com' },
       })
       await request(http)
@@ -1028,7 +1063,7 @@ describe('Auth (e2e)', () => {
       })
       .expect(400)
     expect(
-      await prisma.client.user.count({
+      await prisma.system.user.count({
         where: { email: { in: ['spaces-org@test.nexus', 'spaces-name@test.nexus'] } },
       }),
     ).toBe(0)
@@ -1066,7 +1101,7 @@ describe('Auth (e2e)', () => {
         unknown.push(await took(`nobody-${i}@test.nexus`))
       }
     } finally {
-      await prisma.client.user.update({
+      await prisma.system.user.update({
         where: { email: EMAIL },
         data: { failedLoginAttempts: 0, lockoutUntil: null },
       })

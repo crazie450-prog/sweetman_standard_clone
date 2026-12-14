@@ -1,0 +1,14 @@
+[Unit]
+Description=Nexus database and uploads backup (with restore check)
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+User=@DEPLOY_USER@
+Group=@DEPLOY_USER@
+Environment=BACKUP_DIR=/var/backups/nexus
+ExecStart=@APP_DIR@/deploy/vps/backup.sh --verify
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

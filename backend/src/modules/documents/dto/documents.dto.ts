@@ -1,18 +1,20 @@
 import {
   ArrayMaxSize,
   ArrayNotEmpty,
+  Equals,
   IsArray,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsObject,
   IsOptional,
   IsPositive,
   IsString,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator'
 import { Type } from 'class-transformer'
-import { StrictBoolean } from '../../../common/validation/boolean'
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { StrictId, TrimmedName } from '../../../common/validation/trimmed'
 import { PageQuery } from '../../../common/dto/pagination.dto'
@@ -94,6 +96,40 @@ export class NameMappingDto {
   ingredientId!: string
 }
 
+export const CREATE_MISSING_GONE =
+  'createMissing is no longer read: list the names to add in createNames, each with the unit it is counted in'
+
+export class NewIngredientDto {
+  @ApiProperty({ example: 'Yuzu Juice', description: 'The name the lines of the document carry' })
+  @TrimmedName(200)
+  name!: string
+
+  @ApiProperty({
+    example: 'l',
+    description: 'The unit it is counted in; empty while none is chosen',
+  })
+  @IsString()
+  @MaxLength(20)
+  unit!: string
+
+  @ApiPropertyOptional({ nullable: true, description: 'A category of ingredients' })
+  @IsOptional()
+  @StrictId()
+  categoryId?: string | null
+}
+
+export class AcceptedMatchDto {
+  @ApiProperty({ description: 'The index of the line on the document' })
+  @IsInt()
+  @Min(0)
+  line!: number
+
+  @ApiProperty({ description: 'The ingredient accepted for that line' })
+  @StrictId()
+  @IsNotEmpty()
+  ingredientId!: string
+}
+
 class EditedDocumentDto {
   @IsString()
   @MaxLength(40)
@@ -101,6 +137,27 @@ class EditedDocumentDto {
 
   @IsObject()
   payload!: Record<string, unknown>
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => AcceptedMatchDto)
+  acceptedMatches?: AcceptedMatchDto[]
+}
+
+class PartAcceptsDto {
+  @ApiProperty({ description: 'A document of ids' })
+  @IsString()
+  @MaxLength(40)
+  id!: string
+
+  @ApiProperty({ type: [AcceptedMatchDto] })
+  @IsArray()
+  @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => AcceptedMatchDto)
+  acceptedMatches!: AcceptedMatchDto[]
 }
 
 export class ConfirmManyDto {
@@ -111,14 +168,32 @@ export class ConfirmManyDto {
   @MaxLength(40, { each: true })
   ids!: string[]
 
+  @Equals(undefined, { message: CREATE_MISSING_GONE })
+  createMissing?: unknown
+
+  @ApiPropertyOptional({ type: [NewIngredientDto] })
   @IsOptional()
-  @StrictBoolean()
-  createMissing?: boolean
+  @IsArray()
+  @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => NewIngredientDto)
+  createNames?: NewIngredientDto[]
 
   @IsOptional()
   @ValidateNested()
   @Type(() => EditedDocumentDto)
   edited?: EditedDocumentDto
+
+  @ApiPropertyOptional({
+    type: [PartAcceptsDto],
+    description: 'The matches accepted on each opened part, at most one entry per document of ids',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => PartAcceptsDto)
+  accepted?: PartAcceptsDto[]
 }
 
 class AddedIngredientDto {
@@ -131,6 +206,13 @@ class AddedIngredientDto {
   @IsNotEmpty()
   @MaxLength(20)
   unit!: string
+
+  @ApiPropertyOptional({
+    description: 'The category of a new ingredient; an existing one keeps its own',
+  })
+  @IsOptional()
+  @StrictId()
+  categoryId?: string
 }
 
 class FileConversionDto {
@@ -175,4 +257,18 @@ export class FileUnitsDto {
   @ValidateNested({ each: true })
   @Type(() => FileConversionDto)
   conversions?: FileConversionDto[]
+
+  @ApiPropertyOptional({
+    type: [String],
+    example: ['to taste'],
+    description:
+      'Phrases of this file to add as units of the organization, confirmed by the person',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  @IsNotEmpty({ each: true })
+  @MaxLength(16, { each: true })
+  units?: string[]
 }

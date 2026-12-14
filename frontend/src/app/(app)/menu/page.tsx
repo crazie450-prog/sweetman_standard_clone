@@ -1,6 +1,6 @@
 'use client'
 
-import { use, useState } from 'react'
+import { use, useState, useSyncExternalStore } from 'react'
 import {
   Badge,
   Button,
@@ -22,6 +22,9 @@ import {
   THead,
   TR,
   useToast,
+  ModalCancel,
+  useUnsaved,
+  QueryErrorRow,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { menuService, type MenuItem } from '@/lib/api/services'
@@ -35,6 +38,7 @@ import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 
 const NO_MENU = '__none'
+const noChange = () => () => {}
 
 const costed = (m: MenuItem) => m.recipes.length > 0
 const margin = (m: MenuItem) => m.price - m.cost
@@ -52,7 +56,13 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
   const invalidate = useInvalidate()
   const { can, changesHere, worksEverywhere } = useCurrentUser()
 
-  const { data: MENU_ITEMS = [], isLoading } = useQuery(queries.menuItems())
+  const {
+    data: MENU_ITEMS = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery(queries.menuItems())
   const { data: recipes = [] } = useQuery(queries.recipes())
   const { data: kpis } = useQuery(queries.dashboardKpis())
   const overTarget = (m: MenuItem) => costed(m) && aboveTarget(foodCostPct(m), kpis?.foodCostTarget)
@@ -76,13 +86,27 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
       x.locations.some((l) => l.id === locationId)
   )
   const [seeded, setSeeded] = useState(!fromRecipe && !onMenu)
-  if (!seeded && activeLocationId) {
+  const hydrated = useSyncExternalStore(
+    noChange,
+    () => true,
+    () => false
+  )
+  if (!seeded && hydrated) {
     setSeeded(true)
-    setLocationId(activeLocationId)
+    if (activeLocationId) setLocationId(activeLocationId)
   }
   const [isActive, setIsActive] = useState(true)
   const [lines, setLines] = useState<RecipeLine[]>([{ recipeId: fromRecipe ?? '', portions: '1' }])
   const [lineError, setLineError] = useState('')
+  const unsaved = useUnsaved(open && seeded, {
+    name,
+    price,
+    categoryId,
+    pickedLocation,
+    menuIds,
+    isActive,
+    lines,
+  })
   const [pendingDelete, setPendingDelete] = useState<MenuItem | null>(null)
 
   const openCreate = () => {
@@ -189,19 +213,21 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
     <>
       <PageHeader
         title="Menu Management"
-        subtitle="Menu items, prices and profit margins, costed on the organization's shared ingredient prices"
+        subtitle="Menu items, prices and profit margins, costed at the ingredient prices of the location in the header, or the organization's shared prices under All locations"
       />
 
-      <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard label="Total Items" value={totalItems} />
-        <KpiCard label="Active Items" value={activeItems} valueClass="text-success" />
-        <KpiCard label="Avg Price" value={formatMoney(avgPrice)} />
-        <KpiCard
-          label="Avg Margin"
-          value={formatPercent(avgMargin)}
-          valueClass={avgMargin === null || avgMargin >= 0 ? 'text-success' : 'text-danger'}
-        />
-      </div>
+      {!isError && (
+        <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <KpiCard label="Total Items" value={totalItems} />
+          <KpiCard label="Active Items" value={activeItems} valueClass="text-success" />
+          <KpiCard label="Avg Price" value={formatMoney(avgPrice)} />
+          <KpiCard
+            label="Avg Margin"
+            value={formatPercent(avgMargin)}
+            valueClass={avgMargin === null || avgMargin >= 0 ? 'text-success' : 'text-danger'}
+          />
+        </div>
+      )}
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
         {can('staff') && (
@@ -263,6 +289,13 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
         <TBody>
           {isLoading ? (
             <TableEmpty colSpan={12}>Loading menu items…</TableEmpty>
+          ) : isError ? (
+            <QueryErrorRow
+              colSpan={12}
+              title="The menu items could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
           ) : rows.length === 0 ? (
             <TableEmpty colSpan={12}>
               No menu items found. Create your first menu item to get started.
@@ -351,6 +384,7 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={editing ? 'Edit Menu Item' : 'New Menu Item'}
         footer={
           <>
@@ -359,9 +393,7 @@ function MenuPage({ fromRecipe, onMenu }: { fromRecipe: string | null; onMenu: s
                 {lineError}
               </p>
             )}
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button onClick={submit} disabled={save.isPending}>
               {editing ? 'Save Item' : 'Create Item'}
             </Button>

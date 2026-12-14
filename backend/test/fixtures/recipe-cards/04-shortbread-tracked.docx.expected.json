@@ -1,0 +1,30 @@
+{
+  "recipes": [
+    {
+      "name": "Shortbread",
+      "portions": 16,
+      "items": [
+        {
+          "rawName": "plain flour",
+          "quantity": 250,
+          "unit": "g"
+        },
+        {
+          "rawName": "unsalted butter, softened",
+          "quantity": 170,
+          "unit": "g"
+        },
+        {
+          "rawName": "caster sugar",
+          "quantity": 80,
+          "unit": "g"
+        },
+        {
+          "rawName": "sea salt",
+          "quantity": 1,
+          "unit": "pinch"
+        }
+      ]
+    }
+  ]
+}

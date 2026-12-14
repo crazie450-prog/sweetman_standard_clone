@@ -14,7 +14,11 @@ import {
   THead,
   TR,
   TableEmpty,
+  TableLoading,
+  QueryError,
+  QueryErrorRow,
   TextField,
+  SelectField,
   BackwardsPeriod,
   Icon,
   PAGE_SIZE,
@@ -104,26 +108,56 @@ const TAB_ICON: Record<Tab, IconName> = {
 const RANGE_AWARE_TABS: Tab[] = ['Inventory History', 'Usage Over Time', 'Production History']
 
 export default function ReportsPage() {
-  const { data: PRICE_ROWS = [] } = useQuery(queries.priceTrends())
+  const {
+    data: PRICE_ROWS = [],
+    isLoading: pricesLoading,
+    isLoadingError: pricesFailed,
+    error: pricesError,
+    refetch: refetchPrices,
+  } = useQuery(queries.priceTrends())
   const [applied, setApplied] = useState(() => lastDays(30))
   const [from, setFrom] = useState(applied.from)
   const [to, setTo] = useState(applied.to)
   const backwards = endsBeforeBegins(applied)
-  const [txOffset, setTxOffset] = usePageOffset(applied.from, applied.to)
+  const [ingredientId, setIngredientId] = useState('')
+  const { data: ingredientChoices = [] } = useQuery(queries.ingredientsWithArchived())
+  const [txOffset, setTxOffset] = usePageOffset(applied.from, applied.to, ingredientId)
   const [batchOffset, setBatchOffset] = usePageOffset(applied.from, applied.to)
-  const { data: txPage } = useQuery({
-    ...queries.inventoryTransactions({ ...applied, offset: txOffset, limit: PAGE_SIZE }),
+  const {
+    data: txPage,
+    isLoading: txLoading,
+    isLoadingError: txFailed,
+    error: txError,
+    refetch: refetchTx,
+  } = useQuery({
+    ...queries.inventoryTransactions({
+      ...applied,
+      ingredientId: ingredientId || undefined,
+      offset: txOffset,
+      limit: PAGE_SIZE,
+    }),
     enabled: !backwards,
   })
   const { data: txSummary } = useQuery({
-    ...queries.inventoryTransactionsSummary(applied),
+    ...queries.inventoryTransactionsSummary(applied, ingredientId || undefined),
     enabled: !backwards,
   })
-  const { data: USAGE_ROWS = [] } = useQuery({
+  const {
+    data: USAGE_ROWS = [],
+    isLoading: usageLoading,
+    isLoadingError: usageFailed,
+    error: usageError,
+    refetch: refetchUsage,
+  } = useQuery({
     ...queries.inventoryUsage(applied),
     enabled: !backwards,
   })
-  const { data: batchPage } = useQuery({
+  const {
+    data: batchPage,
+    isLoadingError: batchesFailed,
+    error: batchesError,
+    refetch: refetchBatches,
+  } = useQuery({
     ...queries.production({ ...applied, offset: batchOffset, limit: PAGE_SIZE }),
     enabled: !backwards,
   })
@@ -268,9 +302,22 @@ export default function ReportsPage() {
             />
           </div>
           <Card className="mt-6">
-            <h2 className="section-title mb-4 text-base font-semibold text-text">
-              Transaction History
-            </h2>
+            <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+              <h2 className="section-title text-base font-semibold text-text">
+                Transaction History
+              </h2>
+              <SelectField
+                label="Ingredient"
+                placeholder="All ingredients"
+                options={ingredientChoices.map((i) => ({
+                  value: i.id,
+                  label: i.isActive ? i.name : `${i.name} (archived)`,
+                }))}
+                value={ingredientId}
+                onChange={(e) => setIngredientId(e.target.value)}
+                className="w-56"
+              />
+            </div>
             <Table>
               <THead>
                 <TR>
@@ -284,8 +331,21 @@ export default function ReportsPage() {
                 </TR>
               </THead>
               <TBody>
-                {transactions.length === 0 ? (
-                  <TableEmpty colSpan={7}>No transactions in the selected date range.</TableEmpty>
+                {txFailed ? (
+                  <QueryErrorRow
+                    colSpan={7}
+                    title="The transactions could not be loaded."
+                    error={txError}
+                    onRetry={refetchTx}
+                  />
+                ) : txLoading ? (
+                  <TableLoading colSpan={7} />
+                ) : transactions.length === 0 ? (
+                  <TableEmpty colSpan={7}>
+                    {ingredientId
+                      ? 'No transactions of this ingredient in the selected date range.'
+                      : 'No transactions in the selected date range.'}
+                  </TableEmpty>
                 ) : (
                   transactions.map((t) => (
                     <TR key={t.id}>
@@ -354,8 +414,21 @@ export default function ReportsPage() {
                 </TR>
               </THead>
               <TBody>
-                {USAGE_ROWS.length === 0 && (
-                  <TableEmpty colSpan={5}>No usage recorded in the selected date range.</TableEmpty>
+                {usageFailed ? (
+                  <QueryErrorRow
+                    colSpan={5}
+                    title="The usage could not be loaded."
+                    error={usageError}
+                    onRetry={refetchUsage}
+                  />
+                ) : usageLoading ? (
+                  <TableLoading colSpan={5} />
+                ) : (
+                  USAGE_ROWS.length === 0 && (
+                    <TableEmpty colSpan={5}>
+                      No usage recorded in the selected date range.
+                    </TableEmpty>
+                  )
                 )}
                 {USAGE_ROWS.map((r) => (
                   <TR key={r.id}>
@@ -406,7 +479,13 @@ export default function ReportsPage() {
             <h2 className="section-title mb-4 text-base font-semibold text-text">
               Production History
             </h2>
-            {productionRows.length === 0 ? (
+            {batchesFailed ? (
+              <QueryError
+                title="The production records could not be loaded."
+                error={batchesError}
+                onRetry={refetchBatches}
+              />
+            ) : productionRows.length === 0 ? (
               <EmptyState
                 title="No production records"
                 hint="Production batches will appear here once recipes are produced within the selected date range."
@@ -481,8 +560,19 @@ export default function ReportsPage() {
                 </TR>
               </THead>
               <TBody>
-                {PRICE_ROWS.length === 0 && (
-                  <TableEmpty colSpan={5}>No price has been recorded yet.</TableEmpty>
+                {pricesFailed ? (
+                  <QueryErrorRow
+                    colSpan={5}
+                    title="The price trends could not be loaded."
+                    error={pricesError}
+                    onRetry={refetchPrices}
+                  />
+                ) : pricesLoading ? (
+                  <TableLoading colSpan={5} />
+                ) : (
+                  PRICE_ROWS.length === 0 && (
+                    <TableEmpty colSpan={5}>No price has been recorded yet.</TableEmpty>
+                  )
                 )}
                 {PRICE_ROWS.map((r) => (
                   <TR key={r.id}>

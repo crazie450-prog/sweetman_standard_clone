@@ -22,21 +22,34 @@ import {
   useToast,
   Progress,
   Icon,
+  ModalCancel,
+  useUnsaved,
+  QueryErrorRow,
 } from '@/components/ui'
 import Link from 'next/link'
+import { LocationNeeded } from '@/components/layout/LocationNeeded'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { inventoryService } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useCurrentUser } from '@/lib/api/useCurrentUser'
 import { useActiveLocationId } from '@/lib/api/useActiveLocation'
-import { formatMoney } from '@/lib/utils/format'
+import { formatDate, formatMoney } from '@/lib/utils/format'
+import { today } from '@/lib/utils/date-range'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 
 const categoryOf = (i: { category?: string }) => i.category || 'Uncategorized'
 
 export default function InventoryPage() {
-  const { data: ingredients = [], isLoading } = useQuery(queries.inventory())
+  const [asOf, setAsOf] = useState('')
+  const [latest] = useState(today)
+  const {
+    data: ingredients = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery(queries.inventory(asOf || undefined))
   const [adjustFor, setAdjustFor] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('')
@@ -51,6 +64,7 @@ export default function InventoryPage() {
   const [txQty, setTxQty] = useState('')
   const [txNote, setTxNote] = useState('')
   const [txCost, setTxCost] = useState('')
+  const unsaved = useUnsaved(!!adjustFor, { txType, txQty, txNote, txCost })
 
   const low = ingredients.filter((i) => i.status === 'low')
   const totalValue = ingredients.reduce((s, i) => s + i.value, 0)
@@ -145,32 +159,34 @@ export default function InventoryPage() {
         }
       />
 
-      <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="Total Items"
-          value={ingredients.length}
-          tone="slate"
-          icon={<Icon name="box" />}
-        />
-        <KpiCard
-          label="Low Stock Items"
-          value={low.length}
-          tone={low.length > 0 ? 'warning' : 'slate'}
-          icon={<Icon name="alert" />}
-        />
-        <KpiCard
-          label="Inventory Value"
-          value={formatMoney(totalValue)}
-          tone="success"
-          icon={<Icon name="dollar" />}
-        />
-        <KpiCard
-          label="Categories"
-          value={categories.length}
-          tone="primary"
-          icon={<Icon name="tag" />}
-        />
-      </div>
+      {!isError && (
+        <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <KpiCard
+            label="Total Items"
+            value={ingredients.length}
+            tone="slate"
+            icon={<Icon name="box" />}
+          />
+          <KpiCard
+            label="Low Stock Items"
+            value={low.length}
+            tone={low.length > 0 ? 'warning' : 'slate'}
+            icon={<Icon name="alert" />}
+          />
+          <KpiCard
+            label="Inventory Value"
+            value={formatMoney(totalValue)}
+            tone="success"
+            icon={<Icon name="dollar" />}
+          />
+          <KpiCard
+            label="Categories"
+            value={categories.length}
+            tone="primary"
+            icon={<Icon name="tag" />}
+          />
+        </div>
+      )}
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput
@@ -203,7 +219,26 @@ export default function InventoryPage() {
           checked={lowOnly}
           onChange={(e) => setLowOnly(e.target.checked)}
         />
+        <TextField
+          label="Stock as of"
+          type="date"
+          value={asOf}
+          max={latest}
+          onChange={(e) => setAsOf(e.target.value)}
+          className="ml-auto w-44"
+        />
       </div>
+
+      {asOf && (
+        <p role="status" className="mb-3 text-sm text-text-muted">
+          Stock as it stood at the end of {formatDate(asOf)}, worked back from the movements
+          recorded since and valued at today&apos;s prices. Clear the date to count or adjust.
+        </p>
+      )}
+
+      {!locationId && can('staff') && (
+        <LocationNeeded action="count or adjust stock" className="mb-3" />
+      )}
 
       <Table pinActions>
         <THead>
@@ -221,6 +256,13 @@ export default function InventoryPage() {
         <TBody>
           {isLoading ? (
             <TableEmpty colSpan={8}>Loading inventory…</TableEmpty>
+          ) : isError ? (
+            <QueryErrorRow
+              colSpan={8}
+              title="The inventory could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
           ) : filtered.length === 0 ? (
             <TableEmpty colSpan={8}>No ingredients match the current filters.</TableEmpty>
           ) : (
@@ -277,8 +319,14 @@ export default function InventoryPage() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={!locationId}
-                        title={locationId ? undefined : 'Choose a location in the header first'}
+                        disabled={!locationId || !!asOf}
+                        title={
+                          asOf
+                            ? 'Clear the date to adjust the stock held now'
+                            : locationId
+                              ? undefined
+                              : 'Choose a location in the header first'
+                        }
                         onClick={() => openAdjust(i.id)}
                       >
                         Adjust
@@ -295,12 +343,11 @@ export default function InventoryPage() {
       <Modal
         open={!!adjustFor}
         onClose={() => setAdjustFor(null)}
+        dirty={unsaved}
         title={`Adjust: ${item?.name ?? ''}`}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setAdjustFor(null)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setAdjustFor(null)} />
             <Button onClick={saveAdjustment} disabled={adjustment.isPending}>
               Save Adjustment
             </Button>

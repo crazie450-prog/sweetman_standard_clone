@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from './watch'
 import {
   ACCOUNTS,
   apiGet,
@@ -75,6 +76,24 @@ async function uploadJson(page: Page, fileName: string, payload: unknown) {
   const row = page.locator('tbody tr').filter({ hasText: fileName })
   await expect(row.getByText('Requires Review')).toBeVisible({ timeout: 20000 })
   return row
+}
+
+async function smallestInputFont(page: Page): Promise<number> {
+  return page.evaluate(() =>
+    Math.min(
+      ...[
+        ...document.querySelectorAll(
+          'dialog[open] input, dialog[open] select, dialog[open] textarea'
+        ),
+      ]
+        .filter(
+          (el) =>
+            el.getClientRects().length > 0 &&
+            !['checkbox', 'radio', 'file', 'hidden'].includes((el as HTMLInputElement).type)
+        )
+        .map((el) => parseFloat(getComputedStyle(el).fontSize))
+    )
+  )
 }
 
 test.describe('A phone runs the core workflows', () => {
@@ -262,6 +281,43 @@ test.describe('A phone runs the core workflows', () => {
     await expect(window).toBeHidden()
   })
 
+  test('purchasing and delivery days: the screens fit the phone and an order opens inside it', async ({
+    page,
+  }) => {
+    await signIn(page, ACCOUNTS.owner)
+    await workAtFirstLocation(page)
+    await page.goto('/purchasing')
+    await settled(page)
+    await expect(page.getByLabel(/^Quantity of /).first()).toBeVisible({ timeout: 15000 })
+    await expectNoHorizontalScroll(page, 'the purchasing screen')
+
+    const quantity = page.getByLabel('Quantity of Heavy Cream 33%')
+    await quantity.scrollIntoViewIfNeeded()
+    await quantity.fill('1')
+    await page.getByRole('button', { name: 'Approve Heavy Cream 33%' }).click()
+    await expectToast(page, /1 item approved/i)
+    const cream = page.locator('tbody tr').filter({ hasText: 'Heavy Cream' }).first()
+    const view = cream.getByRole('button', { name: 'View order' })
+    await view.scrollIntoViewIfNeeded()
+    await view.click()
+    const window = dialog(page)
+    await expect(window).toBeVisible()
+    await expectInsideViewport(page, window)
+    const remove = window.getByRole('button', { name: 'Delete' })
+    await remove.scrollIntoViewIfNeeded()
+    await expectInsideViewport(page, remove)
+    await remove.click()
+    await dialog(page).last().getByRole('button', { name: 'Delete' }).click()
+    await expectToast(page, /deleted/i)
+
+    await page.goto('/vendors')
+    await settled(page)
+    await expectNoHorizontalScroll(page, 'the vendors screen with delivery days')
+    await page.goto('/subscription')
+    await settled(page)
+    await expectNoHorizontalScroll(page, 'the subscription screen')
+  })
+
   test('on a phone the action column scrolls with the row instead of covering it', async ({
     page,
   }) => {
@@ -349,5 +405,153 @@ test.describe('A phone runs the core workflows', () => {
     await expect(page.getByRole('heading', { name: 'Food Cost Analysis', level: 1 })).toBeVisible()
     await expect(page.getByText('Theoretical Cost')).toBeVisible()
     await expectNoHorizontalScroll(page, 'the food-cost screen')
+  })
+
+  test('invoice review: line cards fit the phone, the Review button is on screen, targets are 44 px and inputs 16 px', async ({
+    page,
+  }) => {
+    await signIn(page, ACCOUNTS.owner)
+    await workAtFirstLocation(page)
+    await openFromDrawer(page, 'Documents', /\/documents$/)
+    await page.getByLabel('Document type').selectOption('invoice')
+    const stamp = Date.now()
+    const fileName = `phone-cards-${stamp}-a-file-name-long-enough-to-run-past-the-screen.json`
+    const row = await uploadJson(page, fileName, {
+      kind: 'invoice',
+      number: `PHONE-CARDS-${stamp}`,
+      items: [
+        {
+          rawName: `Phone Probe ${stamp} with a name a supplier printed across the whole width of the paper`,
+          quantity: 1,
+          unit: 'kg',
+          unitPrice: 2,
+        },
+        ...Array.from({ length: 9 }, (_, i) => ({
+          rawName: `Phone Probe ${stamp} Line ${i + 2}`,
+          quantity: i + 1,
+          unit: 'kg',
+          unitPrice: 1.5,
+        })),
+      ],
+    })
+    await expectNoHorizontalScroll(page, 'the documents screen')
+    await row.locator('td').first().scrollIntoViewIfNeeded()
+    const reviewButton = row.getByRole('button', { name: 'Review' })
+    await expectInsideViewport(page, reviewButton)
+
+    await reviewButton.click()
+    const review = dialog(page)
+    await expect(review).toBeVisible()
+    await expect(review.getByRole('columnheader', { name: 'Unit price' })).toBeHidden()
+    await expectNoHorizontalScroll(page, 'the review')
+    const sideways = await review
+      .locator('table')
+      .first()
+      .evaluate((table) => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)
+    expect(sideways, 'the line cards scroll sideways').toBeLessThanOrEqual(1)
+    const width = page.viewportSize()!.width
+    const name = (await review.getByLabel('Name of line 1', { exact: true }).boundingBox())!
+    expect(name.x + name.width).toBeLessThanOrEqual(width)
+
+    const remove = review.getByRole('button', { name: 'Remove line' }).first()
+    await remove.scrollIntoViewIfNeeded()
+    const removeBox = (await remove.boundingBox())!
+    expect(removeBox.width).toBeGreaterThanOrEqual(44)
+    expect(removeBox.height).toBeGreaterThanOrEqual(44)
+    expect(removeBox.x + removeBox.width).toBeLessThanOrEqual(width)
+    const add = review.getByRole('button', { name: 'Add line' })
+    await add.scrollIntoViewIfNeeded()
+    const addBox = (await add.boundingBox())!
+    expect(addBox.width).toBeGreaterThanOrEqual(44)
+    expect(addBox.height).toBeGreaterThanOrEqual(44)
+    expect(await smallestInputFont(page)).toBeGreaterThanOrEqual(16)
+
+    await review.getByRole('button', { name: 'Cancel' }).click()
+    await expect(review).toBeHidden()
+    await row.getByRole('button', { name: 'Delete' }).click()
+    await dialog(page).getByRole('button', { name: 'Delete' }).click()
+    await expectToast(page, /deleted/i)
+  })
+
+  test('a searchable list opens inside the screen with 44 px rows and no sideways scroll', async ({
+    page,
+  }) => {
+    await signIn(page, ACCOUNTS.owner)
+    await page.goto('/recipes/new')
+    await settled(page)
+    await page.getByLabel('Recipe name').fill('Probe Phone List')
+    await page.getByRole('button', { name: 'Continue' }).click()
+    const field = page.getByRole('combobox', { name: 'Ingredient' })
+    await field.click()
+    const list = field.locator('xpath=..').getByRole('listbox')
+    await expect(list).toBeVisible()
+    const viewport = page.viewportSize()!
+    const box = (await list.boundingBox())!
+    expect(box.x).toBeGreaterThanOrEqual(0)
+    expect(box.x + box.width).toBeLessThanOrEqual(viewport.width)
+    const heights = await list
+      .getByRole('option')
+      .evaluateAll((all) => all.map((el) => el.getBoundingClientRect().height))
+    expect(heights.length).toBeGreaterThan(1)
+    expect(Math.min(...heights)).toBeGreaterThanOrEqual(44)
+    const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth)
+    expect(scrollWidth).toBeLessThanOrEqual(viewport.width)
+  })
+})
+
+test.describe('New ingredients on a phone of 390 px', () => {
+  test.use({ viewport: { width: 390, height: 844 } })
+
+  test('each name is a card that fits the screen, with 16 px inputs and a 44 px tick', async ({
+    page,
+  }) => {
+    await signIn(page, ACCOUNTS.owner)
+    await workAtFirstLocation(page)
+    await openFromDrawer(page, 'Documents', /\/documents$/)
+    await page.getByLabel('Document type').selectOption('invoice')
+    const stamp = Date.now()
+    const names = ['Basil', 'Lime Leaf', 'Lemongrass'].map((n) => `Phone New ${stamp} ${n}`)
+    const row = await uploadJson(page, `phone-new-${stamp}.json`, {
+      kind: 'invoice',
+      number: `PHONE-NEW-${stamp}`,
+      items: names.map((rawName, i) => ({ rawName, quantity: i + 1, unit: 'kg', unitPrice: 2 })),
+    })
+    await row.getByRole('button', { name: 'Review' }).click()
+    const review = dialog(page)
+    const table = review.getByRole('region', { name: 'New ingredients' })
+    await expect(table.locator('tbody tr')).toHaveCount(3)
+    await expect(table.getByRole('columnheader', { name: 'Create' })).toBeHidden()
+    await table.scrollIntoViewIfNeeded()
+    const sideways = await table
+      .locator('table')
+      .evaluate((t) => t.parentElement!.scrollWidth - t.parentElement!.clientWidth)
+    expect(sideways, 'the new ingredients scroll sideways').toBeLessThanOrEqual(1)
+    await expectNoHorizontalScroll(page, 'the new ingredients')
+    const width = page.viewportSize()!.width
+    for (const name of names) {
+      for (const label of [`Name of new ${name}`, `Unit of new ${name}`, `Category of ${name}`]) {
+        const box = (await table.getByLabel(label).boundingBox())!
+        expect(box.x + box.width, `${label} runs past the screen`).toBeLessThanOrEqual(width)
+      }
+      const tick = (await table
+        .locator('label')
+        .filter({ has: page.getByLabel(`Create ${name}`) })
+        .boundingBox())!
+      expect(tick.width).toBeGreaterThanOrEqual(44)
+      expect(tick.height).toBeGreaterThanOrEqual(44)
+    }
+    const fonts = await table
+      .locator('input:not([type="checkbox"]), select')
+      .evaluateAll((all) => all.map((el) => parseFloat(getComputedStyle(el).fontSize)))
+    expect(Math.min(...fonts)).toBeGreaterThanOrEqual(16)
+    await page.screenshot({
+      path: test.info().outputPath('phone-new-ingredients-390.png'),
+      fullPage: true,
+    })
+    await review.getByRole('button', { name: 'Cancel' }).click()
+    await expect(review).toBeHidden()
+    await row.getByRole('button', { name: 'Delete' }).click()
+    await dialog(page).getByRole('button', { name: 'Delete' }).click()
+    await expectToast(page, /deleted/i)
   })
 })

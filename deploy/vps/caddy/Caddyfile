@@ -1,0 +1,37 @@
+# Nexus — reverse proxy with automatic HTTPS (Let's Encrypt, renewed by Caddy).
+# APP_DOMAIN, API_DOMAIN and ACME_EMAIL come from .env through docker-compose.yml.
+# Certificates are issued on first start once both A records point here and
+# ports 80/443 are open.
+
+{
+	email {$ACME_EMAIL}
+}
+
+(common) {
+	encode zstd gzip
+	log {
+		output stdout
+		format json
+	}
+}
+
+{$APP_DOMAIN} {
+	import common
+	reverse_proxy web:3000 {
+		# Hold requests while the container is being replaced instead of answering 502
+		lb_try_duration 30s
+		lb_try_interval 500ms
+	}
+}
+
+{$API_DOMAIN} {
+	import common
+	# Uploads are capped at 15 MB by the API; leave room for multipart overhead
+	request_body {
+		max_size 20MB
+	}
+	reverse_proxy api:8000 {
+		lb_try_duration 30s
+		lb_try_interval 500ms
+	}
+}

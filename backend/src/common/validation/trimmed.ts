@@ -1,6 +1,7 @@
 import { applyDecorators } from '@nestjs/common'
 import { Transform } from 'class-transformer'
 import { IsNotEmpty, IsString, MaxLength } from 'class-validator'
+import { spaced } from '../utils/spacing'
 
 const asSent = ({ obj, key }: { obj: unknown; key: string }) =>
   (obj as Record<string, unknown>)[key]
@@ -14,7 +15,7 @@ export function TrimmedName(maxLength: number) {
   return applyDecorators(
     Transform((params) => {
       const value = asSent(params)
-      return typeof value === 'string' ? value.trim() : value
+      return typeof value === 'string' ? spaced(value) : value
     }),
     IsString(),
     IsNotEmpty(),

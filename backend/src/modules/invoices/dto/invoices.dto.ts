@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger'
-import { Type } from 'class-transformer'
+import { Transform, Type } from 'class-transformer'
 import { PageQuery } from '../../../common/dto/pagination.dto'
 import {
   ArrayMinSize,
@@ -48,6 +48,9 @@ export class CreateInvoiceDto {
   vendorId?: string
 
   @ApiPropertyOptional({ description: 'Invoice number as printed by the vendor' })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() || null : value,
+  )
   @IsOptional()
   @IsString()
   @MaxLength(60)

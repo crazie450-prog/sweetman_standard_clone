@@ -2,6 +2,7 @@ import type { Ingredient, MenuItem } from '../../generated/prisma/client'
 import { serialized, type Serial } from '../../common/utils/serialize'
 import type { TenantScopedClient } from '../../prisma/prisma.service'
 import { catalogueLock, ingredientAliasLock, salesAliasLock } from '../../rules/names'
+import { spaced } from '../../common/utils/spacing'
 import { splitPrep } from './prep'
 
 type Reader = Pick<
@@ -9,7 +10,7 @@ type Reader = Pick<
   'vendorProduct' | 'ingredient' | 'ingredientAlias' | 'menuItem' | 'menuItemAlias'
 >
 
-export const key = (text: string) => text.trim().toLowerCase()
+export const key = (text: string) => spaced(text).toLowerCase()
 
 export function spellings(text: string): string[] {
   const word = key(text)
@@ -23,16 +24,27 @@ export function spellings(text: string): string[] {
   return out
 }
 
-function spelledAs<T>(map: Map<string, T>, text: string): T | undefined {
-  for (const spelling of spellings(text)) {
+export const sameWord = (text: string) => [...spellings(text)].sort()[0]
+
+export type MatchKind = 'sku' | 'vendorProduct' | 'name' | 'alias' | 'plural' | 'prep'
+
+export const WEAK_MATCHES: ReadonlySet<MatchKind> = new Set<MatchKind>(['alias', 'plural', 'prep'])
+
+export type Match = { ingredient: Ingredient; via: MatchKind; conflict?: Ingredient }
+
+function spelledAs<T>(map: Map<string, T>, text: string): { found: T; exact: boolean } | undefined {
+  const [own, ...others] = spellings(text)
+  const exact = map.get(own)
+  if (exact) return { found: exact, exact: true }
+  for (const spelling of others) {
     const found = map.get(spelling)
-    if (found) return found
+    if (found) return { found, exact: false }
   }
   return undefined
 }
 
 export const anyOf = (texts: Iterable<string>) => {
-  const wanted = [...new Set([...texts].map((t) => t.trim()).filter(Boolean))]
+  const wanted = [...new Set([...texts].map(spaced).filter(Boolean))]
   return { in: wanted, mode: 'insensitive' as const }
 }
 
@@ -101,24 +113,45 @@ export class IngredientBook {
     )
   }
 
-  find(rawName: string, sku?: string): Ingredient | null {
+  find(rawName: string, sku?: string): Match | null {
     const code = sku?.trim()
-    return (
-      (code ? this.byCode.get(key(code)) : undefined) ??
-      this.byProduct.get(key(rawName)) ??
-      spelledAs(this.byName, rawName) ??
-      spelledAs(this.byAlias, rawName) ??
-      null
-    )
+    const coded = code ? this.byCode.get(key(code)) : undefined
+    if (coded) {
+      const named = this.named(rawName)
+      return named && named.ingredient.id !== coded.id
+        ? { ingredient: coded, via: 'sku', conflict: named.ingredient }
+        : { ingredient: coded, via: 'sku' }
+    }
+    return this.named(rawName)
   }
 
-  prepared(rawName: string): { ingredient: Ingredient | null; prep: string | null } {
-    const whole = spelledAs(this.byName, rawName) ?? spelledAs(this.byAlias, rawName)
-    if (whole) return { ingredient: whole, prep: null }
+  prepared(rawName: string): {
+    ingredient: Ingredient | null
+    prep: string | null
+    via: MatchKind | null
+  } {
+    const whole = this.whole(rawName)
+    if (whole) return { ingredient: whole.ingredient, prep: null, via: whole.via }
     const { name, prep } = splitPrep(rawName)
-    if (!prep) return { ingredient: null, prep: null }
-    const product = spelledAs(this.byName, name) ?? spelledAs(this.byAlias, name)
-    return product ? { ingredient: product, prep } : { ingredient: null, prep: null }
+    if (!prep) return { ingredient: null, prep: null, via: null }
+    const product = this.whole(name)
+    return product
+      ? { ingredient: product.ingredient, prep, via: 'prep' }
+      : { ingredient: null, prep: null, via: null }
+  }
+
+  private named(rawName: string): Match | null {
+    const product = this.byProduct.get(key(rawName))
+    if (product) return { ingredient: product, via: 'vendorProduct' }
+    return this.whole(rawName)
+  }
+
+  private whole(rawName: string): Match | null {
+    const name = spelledAs(this.byName, rawName)
+    if (name) return { ingredient: name.found, via: name.exact ? 'name' : 'plural' }
+    const alias = spelledAs(this.byAlias, rawName)
+    if (alias) return { ingredient: alias.found, via: alias.exact ? 'alias' : 'plural' }
+    return null
   }
 }
 
@@ -230,7 +263,7 @@ export class Parking {
       await db.ingredientAlias.createMany({
         data: wanted
           .filter((l) => !parked.has(key(l.rawName)))
-          .map((l) => ({ organizationId, rawName: l.rawName.trim() })),
+          .map((l) => ({ organizationId, rawName: spaced(l.rawName) })),
         skipDuplicates: true,
       })
       return
@@ -256,7 +289,7 @@ export class Parking {
         const code = l.sku?.trim()
         const free = code && !taken.has(key(code)) ? code : null
         if (free) taken.add(key(free))
-        return { organizationId, vendorId, name: l.rawName.trim(), sku: free }
+        return { organizationId, vendorId, name: spaced(l.rawName), sku: free }
       })
     await db.vendorProduct.createMany({ data, skipDuplicates: true })
   }

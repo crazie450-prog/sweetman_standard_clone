@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import { apiGet, apiUrl, settled, signIn, signInAs, workAtFirstLocation } from '../helpers'
 
 test.describe('Lists that grow are read a page at a time', () => {
@@ -8,32 +9,49 @@ test.describe('Lists that grow are read a page at a time', () => {
     await signInAs(page, 'owner')
     const locationId = await workAtFirstLocation(page)
     const here = { 'X-Location-Id': locationId }
-    const recommended = await page.request.get(apiUrl('/api/purchasing/recommendations'), {
-      headers: here,
-    })
-    const { rows } = (await recommended.json()) as { rows: { ingredientId: string }[] }
-    expect(rows.length, 'the location has something to order').toBeGreaterThan(0)
-
     const before = (
       (await (
         await page.request.get(apiUrl('/api/purchasing/drafts?limit=1'), { headers: here })
       ).json()) as { pagination: { total: number } }
     ).pagination.total
+    // A vendor has one open draft at a location, so every draft is for a vendor of its own
+    const stamp = Date.now()
     const made: string[] = []
+    const ingredients: string[] = []
+    const vendors: string[] = []
     try {
       while (before + made.length <= 50) {
+        const vendor = await page.request.post(apiUrl('/api/vendors'), {
+          headers: here,
+          data: { name: `Pager vendor ${stamp} ${made.length}` },
+        })
+        expect(vendor.ok(), `POST vendor → ${vendor.status()}`).toBeTruthy()
+        const vendorId = ((await vendor.json()) as { id: string }).id
+        vendors.push(vendorId)
+        const created = await page.request.post(apiUrl('/api/ingredients'), {
+          headers: here,
+          data: {
+            name: `Pager probe ${stamp} ${made.length}`,
+            unit: 'kg',
+            costPerUnit: 1,
+            vendorId,
+          },
+        })
+        expect(created.ok(), `POST ingredient → ${created.status()}`).toBeTruthy()
+        const ingredientId = ((await created.json()) as { id: string }).id
+        ingredients.push(ingredientId)
         const res = await page.request.post(apiUrl('/api/purchasing/drafts'), {
           headers: here,
-          data: { lines: [{ ingredientId: rows[0].ingredientId, quantity: 1 }] },
+          data: { lines: [{ ingredientId, quantity: 1 }] },
         })
-        expect(res.ok()).toBeTruthy()
+        expect(res.ok(), `POST draft → ${res.status()}`).toBeTruthy()
         made.push(...((await res.json()) as { id: string }[]).map((d) => d.id))
       }
       const total = before + made.length
 
       await page.goto('/purchasing')
       await settled(page)
-      const pager = page.getByRole('navigation', { name: 'Draft order pages' })
+      const pager = page.getByRole('navigation', { name: 'Order pages' })
       await expect(pager).toContainText(`1 to 50 of ${total}`)
       await expect(pager.getByRole('button', { name: 'Previous' })).toBeDisabled()
       const firstPage = await page.locator('tbody tr').count()
@@ -48,6 +66,12 @@ test.describe('Lists that grow are read a page at a time', () => {
     } finally {
       for (const id of made) {
         await page.request.delete(apiUrl(`/api/purchasing/drafts/${id}`), { headers: here })
+      }
+      for (const id of ingredients) {
+        await page.request.delete(apiUrl(`/api/ingredients/${id}`), { headers: here })
+      }
+      for (const id of vendors) {
+        await page.request.delete(apiUrl(`/api/vendors/${id}`), { headers: here })
       }
     }
   })

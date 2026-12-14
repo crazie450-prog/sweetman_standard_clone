@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional, PartialType, PickType } from '@nestjs/swagger'
-import { Type } from 'class-transformer'
+import { Transform, Type } from 'class-transformer'
 import {
   IsArray,
   IsNotEmpty,
@@ -13,6 +13,10 @@ import {
 } from 'class-validator'
 import { RECORD_NAME_MAX, TrimmedName } from '../../../common/validation/trimmed'
 import { Count, Quantity } from '../../../common/validation/numeric'
+import { recipeUnit } from '../../../costing/units'
+
+const recipeUnitRead = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? recipeUnit(value) : value
 
 export class RecipeIngredientInput {
   @ApiProperty()
@@ -28,6 +32,7 @@ export class RecipeIngredientInput {
   @IsString()
   @IsNotEmpty()
   @MaxLength(16)
+  @Transform(recipeUnitRead)
   unit!: string
 
   @ApiPropertyOptional({ example: 'diced' })
@@ -83,6 +88,7 @@ export class CreateRecipeDto {
   @IsOptional()
   @IsString()
   @MaxLength(16)
+  @Transform(recipeUnitRead)
   yieldUnit?: string | null
 
   @ApiPropertyOptional({ type: [RecipeIngredientInput] })
@@ -111,6 +117,7 @@ export class AddComponentDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(16)
+  @Transform(recipeUnitRead)
   unit!: string
 
   @ApiPropertyOptional({ example: 'cooled to room temp' })

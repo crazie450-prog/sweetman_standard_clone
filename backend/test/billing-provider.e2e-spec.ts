@@ -97,7 +97,7 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
     http = app.getHttpServer()
     prisma = app.get(PrismaService)
 
-    const org = await prisma.client.organization.findUniqueOrThrow({
+    const org = await prisma.system.organization.findUniqueOrThrow({
       where: { slug: 'golden-fork' },
     })
     goldenForkId = org.id
@@ -117,9 +117,9 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
   })
 
   afterAll(async () => {
-    await prisma.client.billingEvent.deleteMany({ where: { organizationId: goldenForkId } })
-    await prisma.client.location.deleteMany({ where: { id: { in: createdLocations } } })
-    await prisma.client.organization.update({ where: { id: goldenForkId }, data: snapshot })
+    await prisma.system.billingEvent.deleteMany({ where: { organizationId: goldenForkId } })
+    await prisma.system.location.deleteMany({ where: { id: { in: createdLocations } } })
+    await prisma.system.organization.update({ where: { id: goldenForkId }, data: snapshot })
     await app.close()
   })
 
@@ -133,7 +133,7 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
   })
 
   test('identifiers the stub left behind never reach the provider', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: {
         subscriptionStatus: 'active',
@@ -167,12 +167,12 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
     expect(checkout.body).toMatchObject({ url: 'https://checkout.example/session', changed: false })
     expect(called('createCheckout')[0].args[0]).toMatchObject({ customerId: null })
     expect(called('changePlan')).toHaveLength(0)
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.stripeCustomerId).toBe('cus_real')
   })
 
   test('with a subscription on file a plan change updates it instead of opening a second one', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { stripeSubscriptionId: 'sub_real', planId: 'starter' },
     })
@@ -186,20 +186,20 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
     expect((res.body as { url: string }).url).toContain('/subscription?checkout=success')
     expect(called('createCheckout')).toHaveLength(0)
     expect(called('changePlan')[0].args).toEqual(['sub_real', 'enterprise'])
-    const org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    const org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.planId).toBe('enterprise')
   })
 
   test('a provider that cannot be reached does not turn a saved location into an error', async () => {
     seatsFail = true
-    const before = await prisma.client.organization.findUniqueOrThrow({
+    const before = await prisma.system.organization.findUniqueOrThrow({
       where: { id: goldenForkId },
     })
 
     const id = await addLocation()
     expect(called('setQuantity')[0].args[0]).toBe('sub_real')
-    expect(await prisma.client.location.count({ where: { id } })).toBe(1)
-    const after = await prisma.client.organization.findUniqueOrThrow({
+    expect(await prisma.system.location.count({ where: { id } })).toBe(1)
+    const after = await prisma.system.organization.findUniqueOrThrow({
       where: { id: goldenForkId },
     })
     expect(after.billingSeats).toBe(before.billingSeats)
@@ -215,30 +215,30 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
   }
 
   test('seats follow the active locations when the provider answers', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { subscriptionStatus: 'active', stripeSubscriptionId: 'sub_real' },
     })
     const id = await addLocation()
-    const active = await prisma.client.location.count({
+    const active = await prisma.system.location.count({
       where: { organizationId: goldenForkId, isActive: true },
     })
     expect(called('setQuantity')[0].args).toEqual(['sub_real', active])
     expect(
-      (await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
+      (await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
         .billingSeats,
     ).toBe(active)
 
     await request(http).delete(`/api/locations/${id}`).set('Cookie', ownerCookie).expect(200)
     expect(called('setQuantity')[1].args).toEqual(['sub_real', active - 1])
     expect(
-      (await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
+      (await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } }))
         .billingSeats,
     ).toBe(active - 1)
   })
 
   test('a slow answer about the seats does not overwrite a newer count', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { subscriptionStatus: 'active', stripeSubscriptionId: 'sub_real' },
     })
@@ -249,18 +249,18 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
     await addLocation()
     release()
     await first
-    const active = await prisma.client.location.count({
+    const active = await prisma.system.location.count({
       where: { organizationId: goldenForkId, isActive: true },
     })
     const sent = called('setQuantity').map((c) => c.args[1])
     const recorded = (
-      await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+      await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     ).billingSeats
     expect([sent[sent.length - 1], recorded]).toEqual([active, active])
   })
 
   test('two checkouts started at once open them for one billing customer', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { subscriptionStatus: 'trial', stripeCustomerId: null, stripeSubscriptionId: null },
     })
@@ -280,7 +280,7 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
     release()
     await Promise.all([first, second])
     const recorded = (
-      await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+      await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     ).stripeCustomerId
     const asked = called('createCheckout').map(
       (c) => (c.args[0] as { customerId: string | null }).customerId,
@@ -289,7 +289,7 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
   })
 
   test('a completed checkout replaces a stub customer with the real one, and never a real one', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: { subscriptionStatus: 'trial', stripeCustomerId: `stub_cus_${goldenForkId}` },
     })
@@ -303,7 +303,7 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
       status: 'active',
       occurredAt: new Date(),
     })
-    let org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    let org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org).toMatchObject({
       subscriptionStatus: 'active',
       stripeCustomerId: 'cus_from_stripe',
@@ -320,12 +320,12 @@ describe('Billing (e2e, a real provider over records the stub wrote)', () => {
       status: 'active',
       occurredAt: new Date(Date.now() + 1000),
     })
-    org = await prisma.client.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
+    org = await prisma.system.organization.findUniqueOrThrow({ where: { id: goldenForkId } })
     expect(org.stripeCustomerId).toBe('cus_from_stripe')
   })
 
   test('a canceled subscription on file is replaced by a new checkout, not changed', async () => {
-    await prisma.client.organization.update({
+    await prisma.system.organization.update({
       where: { id: goldenForkId },
       data: {
         subscriptionStatus: 'canceled',

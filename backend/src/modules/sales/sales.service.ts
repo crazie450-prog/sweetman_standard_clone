@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service'
 import { reachedLocations, requireLocation, requireTenant } from '../../tenancy/tenant-context'
 import { money, num } from '../../common/utils/decimal'
 import { dishCost } from '../../costing/costing.core'
+import { costsHereWith } from '../../costing/costing.service'
 import { takings } from './takings'
 import { dayKey, recordedAt, statedPeriod } from '../../common/utils/calendar'
 import { zoneHere } from '../../tenancy/organization-zone'
@@ -117,10 +118,11 @@ export class SalesService {
       where: { id: { in: ids } },
       include: {
         recipes: {
-          include: { recipe: { select: { totalCost: true, portions: true } } },
+          include: { recipe: { select: { id: true, totalCost: true, portions: true } } },
         },
       },
     })
+    const costHere = await costsHereWith(this.prisma.client)
     if (menuItems.length !== ids.length)
       throw new BadRequestException({ code: 'UNKNOWN_MENU_ITEM', message: 'Unknown menuItemId' })
     const byId = new Map(menuItems.map((m) => [m.id, m]))
@@ -133,7 +135,15 @@ export class SalesService {
         items: {
           create: dto.items.map((i) => {
             const m = byId.get(i.menuItemId)!
-            const unitCost = dishCost(m.recipes)
+            const unitCost = dishCost(
+              m.recipes.map((r) => ({
+                portions: r.portions,
+                recipe: {
+                  totalCost: costHere(r.recipe.id, r.recipe.totalCost),
+                  portions: r.recipe.portions,
+                },
+              })),
+            )
             return {
               menuItemId: i.menuItemId,
               quantity: i.quantity,

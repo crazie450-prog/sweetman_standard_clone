@@ -1,0 +1,50 @@
+{
+  "recipes": [
+    {
+      "name": "Pavlova",
+      "portions": 8,
+      "items": [
+        {
+          "rawName": "egg whites",
+          "quantity": 4,
+          "unit": ""
+        },
+        {
+          "rawName": "caster sugar",
+          "quantity": 1,
+          "unit": "cup"
+        },
+        {
+          "rawName": "white vinegar",
+          "quantity": 1,
+          "unit": "tsp"
+        },
+        {
+          "rawName": "cornflour",
+          "quantity": 2,
+          "unit": "tsp"
+        },
+        {
+          "rawName": "vanilla extract",
+          "quantity": 0.5,
+          "unit": "tsp"
+        },
+        {
+          "rawName": "salt",
+          "quantity": 0,
+          "unit": "pinch"
+        },
+        {
+          "rawName": "whipping cream",
+          "quantity": 1.5,
+          "unit": "cup"
+        },
+        {
+          "rawName": "passionfruit pulp",
+          "quantity": 0,
+          "unit": "to finish"
+        }
+      ]
+    }
+  ]
+}

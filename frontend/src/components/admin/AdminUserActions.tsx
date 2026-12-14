@@ -51,6 +51,11 @@ export function AdminUserActions({ user, onChanged }: { user: AdminUser; onChang
     onSuccess: (delivery) => {
       if (delivery.emailDelivered) toast('success', `Reset link sent to ${user.email}`)
       else if (delivery.resetUrl) setResetLink(delivery.resetUrl)
+      else
+        toast(
+          'danger',
+          `The reset email to ${user.email} could not be sent; try again in a few minutes`
+        )
     },
     onError: (e) => toast('danger', serverMessage(e, 'Could not issue a reset')),
   })

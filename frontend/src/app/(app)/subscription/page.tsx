@@ -1,9 +1,9 @@
 'use client'
 
 import { RequireRole } from '@/components/layout/RequireRole'
-import { Suspense, useEffect, useRef } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { Badge, Button, Card, useToast } from '@/components/ui'
+import { Badge, Button, Card, ConfirmDialog, useToast } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { billingService, type BillingSubscription } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
@@ -56,15 +56,17 @@ function StatusCard({ sub, trialDays }: { sub: BillingSubscription; trialDays: n
       ? sub.trialEndsAt
         ? `${trialDays} day${trialDays === 1 ? '' : 's'} left · ends ${formatDate(sub.trialEndsAt)}`
         : 'No end date recorded'
-      : sub.status === 'active'
-        ? sub.currentPeriodEnd
-          ? `${sub.provider === 'stripe' ? 'Next payment' : 'Period ends'} ${formatDate(sub.currentPeriodEnd)}`
-          : 'Paid'
-        : sub.status === 'past_due'
+      : sub.status === 'active' && sub.endsAt
+        ? `Canceled: it stays open until ${formatDate(sub.endsAt)} and will not renew`
+        : sub.status === 'active'
           ? sub.currentPeriodEnd
-            ? `Paid period ended ${formatDate(sub.currentPeriodEnd)}`
-            : 'The last payment failed'
-          : 'Choose a plan below to continue'
+            ? `${sub.provider === 'stripe' ? 'Next payment' : 'Period ends'} ${formatDate(sub.currentPeriodEnd)}`
+            : 'Paid'
+          : sub.status === 'past_due'
+            ? sub.pastDueSince
+              ? `The payment of ${formatDate(sub.pastDueSince)} failed`
+              : 'The last payment failed'
+            : 'Choose a plan below to continue'
 
   return (
     <Card
@@ -124,6 +126,8 @@ function BillingPage() {
   const { data: trialDays = 0 } = useQuery(queries.billingTrial())
   const { data: sub } = useQuery(queries.billingSubscription())
 
+  const [switchingTo, setSwitchingTo] = useState<(typeof billingPlans)[number] | null>(null)
+
   const checkoutResult = params.get('checkout')
   const handled = useRef<string | null>(null)
   useEffect(() => {
@@ -144,6 +148,7 @@ function BillingPage() {
   const checkout = useMutation({
     mutationFn: (planId: string) => billingService.checkout(planId),
     onSuccess: ({ url, provider, changed }) => {
+      setSwitchingTo(null)
       if (provider === 'stub' || changed) {
         toast(
           'success',
@@ -190,7 +195,9 @@ function BillingPage() {
             <p className="mt-2 text-sm text-text-muted">{p.description}</p>
             <p className="mt-4">
               <span className="text-3xl font-bold">${p.monthlyPrice}</span>
-              <span className="text-sm font-semibold text-text-muted">/mo</span>
+              <span className="text-sm font-semibold text-text-muted">
+                /mo{sub?.perLocation && p.monthlyPrice > 0 ? ' per location' : ''}
+              </span>
             </p>
             <ul className="mt-4 space-y-2 text-sm">
               {p.features.map((f) => (
@@ -210,7 +217,11 @@ function BillingPage() {
                   variant={p.current ? 'secondary' : 'primary'}
                   disabled={p.current || checkout.isPending}
                   className="w-full"
-                  onClick={() => checkout.mutate(p.id)}
+                  onClick={() =>
+                    sub?.provider === 'stripe' && sub.hasSubscription
+                      ? setSwitchingTo(p)
+                      : checkout.mutate(p.id)
+                  }
                 >
                   {p.current
                     ? 'Current Plan'
@@ -225,6 +236,20 @@ function BillingPage() {
           </Card>
         ))}
       </div>
+
+      <ConfirmDialog
+        open={switchingTo !== null}
+        onClose={() => setSwitchingTo(null)}
+        onConfirm={() => switchingTo && checkout.mutate(switchingTo.id)}
+        title={`Switch to ${switchingTo?.name ?? 'this plan'}?`}
+        confirmLabel="Switch plan"
+        tone="primary"
+        busy={checkout.isPending}
+      >
+        The plan changes now, on the card already on file. The next invoice is for $
+        {switchingTo?.monthlyPrice} a month{sub?.perLocation ? ' per location' : ''}, plus or minus
+        the difference for the days left in this period.
+      </ConfirmDialog>
     </div>
   )
 }

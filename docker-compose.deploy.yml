@@ -13,8 +13,10 @@ services:
     container_name: nexus-api
     environment:
       NODE_ENV: production
+      APP_ENV: ${APP_ENV:-staging}
       PORT: 8000
-      DATABASE_URL: postgresql://nexus:nexus_dev@postgres:5432/nexus
+      DATABASE_URL: postgresql://nexus_app:nexus_app_dev@postgres:5432/nexus
+      DATABASE_SYSTEM_URL: postgresql://nexus:nexus_dev@postgres:5432/nexus
       REDIS_URL: redis://redis:6379
       # env.validation.ts requires at least 32 characters for both
       JWT_ACCESS_SECRET: local-access-secret-not-a-real-key-and-long-enough

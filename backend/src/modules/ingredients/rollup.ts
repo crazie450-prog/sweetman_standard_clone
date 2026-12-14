@@ -23,10 +23,7 @@ export function activeReached(reach: string[] | null) {
 }
 
 export class LocationRollup {
-  private constructor(
-    private readonly locations: readonly { id: string; name: string }[],
-    private readonly reach: string[] | null,
-  ) {}
+  private constructor(private readonly locations: readonly { id: string; name: string }[]) {}
 
   static async load(prisma: PrismaService, reach: string[] | null) {
     const open = await prisma.client.location.findMany({
@@ -34,7 +31,7 @@ export class LocationRollup {
       orderBy: { name: 'asc' },
       select: { id: true, name: true },
     })
-    return new LocationRollup(open, reach)
+    return new LocationRollup(open)
   }
 
   of<T extends SharedRow>(row: T) {
@@ -48,7 +45,7 @@ export class LocationRollup {
     const lowAt = this.lowAt(row, own)
     return {
       ...row,
-      ...(this.reach ? { onHand: this.held(row.stock) } : {}),
+      onHand: this.locations.reduce((sum, l) => sum + this.held(row.stock, l.id), 0),
       locations: this.locations.length,
       vendors: vendors.size,
       costLow: costs.length ? Math.min(...costs) : null,

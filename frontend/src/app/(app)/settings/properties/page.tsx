@@ -8,10 +8,13 @@ import {
   Card,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   TextField,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { locationsService, type LocationDetail } from '@/lib/api/services'
@@ -23,7 +26,13 @@ import { queries } from '@/lib/api/queries'
 const EMPTY = { name: '', address: '', phone: '' }
 
 function LocationsPage() {
-  const { data: locations = [] } = useQuery(queries.locationsAll())
+  const {
+    data: locations = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.locationsAll())
   const invalidate = useInvalidate()
   const { can, changesHere, worksEverywhere } = useCurrentUser()
   const toast = useToast()
@@ -31,6 +40,7 @@ function LocationsPage() {
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<LocationDetail | null>(null)
   const [form, setForm] = useState(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const [pendingArchive, setPendingArchive] = useState<LocationDetail | null>(null)
 
   const openCreate = () => {
@@ -108,7 +118,10 @@ function LocationsPage() {
         }
       />
 
-      {locations.length === 0 && (
+      {isLoadingError && (
+        <QueryError title="The properties could not be loaded." error={error} onRetry={refetch} />
+      )}
+      {!isLoading && !isLoadingError && locations.length === 0 && (
         <EmptyState
           title="No properties found"
           action={
@@ -188,12 +201,11 @@ function LocationsPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={editing ? 'Edit Property' : 'Add Property'}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button onClick={submit} disabled={save.isPending}>
               {editing ? 'Save Property' : 'Create Property'}
             </Button>

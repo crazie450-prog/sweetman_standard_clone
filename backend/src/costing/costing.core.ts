@@ -1,4 +1,4 @@
-import { money, num, rounded } from '../common/utils/decimal'
+import { money, num, rounded, type Numeric } from '../common/utils/decimal'
 import type { Prisma } from '../generated/prisma/client'
 import { bridgedConversion, type IngredientConversion } from './units'
 
@@ -247,7 +247,7 @@ export function toCostRecipes(
       quantity: Prisma.Decimal
       unit?: string
       ingredientId?: string
-      ingredient: { costPerUnit: Prisma.Decimal; unit?: string }
+      ingredient: { costPerUnit: Numeric; unit?: string }
     }[]
   }[],
   conversionsFor: (ingredientId?: string, recipeId?: string) => IngredientConversion[] = () => [],
@@ -259,7 +259,7 @@ export function toCostRecipes(
     yieldUnit: r.yieldUnit,
     ingredients: r.ingredients.map((i) => ({
       quantity: i.quantity.toNumber(),
-      costPerUnit: i.ingredient.costPerUnit.toNumber(),
+      costPerUnit: num(i.ingredient.costPerUnit),
       unit: i.unit,
       pricedIn: i.ingredient.unit,
       conversions: conversionsFor(i.ingredientId, r.id),

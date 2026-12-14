@@ -41,3 +41,21 @@ export async function takeFromStock(tx: StockWriter, draw: StockDraw): Promise<v
     data: { onHand: { decrement: taken } },
   })
 }
+
+export function quantityTooFine(quantity: number): boolean {
+  const kept = Math.round(quantity * 1000) / 1000
+  return quantity !== 0 && Math.abs(kept - quantity) / Math.abs(quantity) > 0.005
+}
+
+export function assertQuantityKept(
+  quantity: number,
+  stated: { quantity: number; unit: string },
+  ingredient: { name: string; unit: string },
+) {
+  if (quantityTooFine(quantity)) {
+    throw new BadRequestException({
+      code: 'QUANTITY_TOO_FINE',
+      message: `${stated.quantity} ${stated.unit} of ${ingredient.name} is ${quantity} ${ingredient.unit}, finer than the thousandth of a ${ingredient.unit} stock is kept to; count ${ingredient.name} in a smaller unit`,
+    })
+  }
+}

@@ -44,16 +44,16 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
     http = app.getHttpServer()
     prisma = app.get(PrismaService)
 
-    const org = await prisma.client.organization.findFirstOrThrow({
+    const org = await prisma.system.organization.findFirstOrThrow({
       where: { slug: 'golden-fork' },
     })
-    const location = await prisma.client.location.findFirstOrThrow({
+    const location = await prisma.system.location.findFirstOrThrow({
       where: { organizationId: org.id, name: 'Golden Fork — Downtown' },
     })
-    const recipe = await prisma.client.recipe.findFirstOrThrow({
+    const recipe = await prisma.system.recipe.findFirstOrThrow({
       where: { organizationId: org.id },
     })
-    const history = await prisma.client.ingredientPriceHistory.groupBy({
+    const history = await prisma.system.ingredientPriceHistory.groupBy({
       by: ['ingredientId'],
       where: { organizationId: org.id },
       _count: true,
@@ -63,7 +63,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
     ingredientId = history[0].ingredientId
 
     for (let i = 0; i < 3; i++) {
-      const doc = await prisma.client.document.create({
+      const doc = await prisma.system.document.create({
         data: {
           organizationId: org.id,
           locationId: location.id,
@@ -77,7 +77,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
         },
       })
       made.documents.push(doc.id)
-      const draft = await prisma.client.purchaseDraft.create({
+      const draft = await prisma.system.purchaseDraft.create({
         data: {
           organizationId: org.id,
           locationId: location.id,
@@ -87,7 +87,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
         },
       })
       made.drafts.push(draft.id)
-      const batch = await prisma.client.production.create({
+      const batch = await prisma.system.production.create({
         data: {
           organizationId: org.id,
           locationId: location.id,
@@ -100,7 +100,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
       })
       made.batches.push(batch.id)
       if (i > 0) {
-        const invoice = await prisma.client.invoice.create({
+        const invoice = await prisma.system.invoice.create({
           data: {
             organizationId: org.id,
             locationId: location.id,
@@ -118,10 +118,10 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
   })
 
   afterAll(async () => {
-    await prisma.client.document.deleteMany({ where: { id: { in: made.documents } } })
-    await prisma.client.purchaseDraft.deleteMany({ where: { id: { in: made.drafts } } })
-    await prisma.client.production.deleteMany({ where: { id: { in: made.batches } } })
-    await prisma.client.invoice.deleteMany({ where: { id: { in: made.invoices } } })
+    await prisma.system.document.deleteMany({ where: { id: { in: made.documents } } })
+    await prisma.system.purchaseDraft.deleteMany({ where: { id: { in: made.drafts } } })
+    await prisma.system.production.deleteMany({ where: { id: { in: made.batches } } })
+    await prisma.system.invoice.deleteMany({ where: { id: { in: made.invoices } } })
     await app.close()
   })
 
@@ -346,7 +346,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
   test('sold lines stay inside the location in the header and the period asked for', async () => {
     const period = { from: '2000-01-01', to: '2100-12-31' }
     const everywhere = (await read('/api/sales', owner, period).expect(200)).body as PageBody
-    const riverside = await prisma.client.location.findFirstOrThrow({
+    const riverside = await prisma.system.location.findFirstOrThrow({
       where: { name: 'Golden Fork — Riverside' },
     })
     const here = (
@@ -356,7 +356,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
         .set('X-Location-Id', riverside.id)
         .expect(200)
     ).body as PageBody
-    const atRiverside = await prisma.client.saleItem.count({
+    const atRiverside = await prisma.system.saleItem.count({
       where: { sale: { locationId: riverside.id } },
     })
     expect(here.pagination.total).toBe(atRiverside)
@@ -378,7 +378,7 @@ describe('Lists that grow are read a page at a time (e2e)', () => {
   })
 
   test('invoices narrow to one vendor', async () => {
-    const vendor = await prisma.client.invoice.findFirstOrThrow({
+    const vendor = await prisma.system.invoice.findFirstOrThrow({
       where: { vendorId: { not: null }, organization: { slug: 'golden-fork' } },
       select: { vendorId: true },
     })

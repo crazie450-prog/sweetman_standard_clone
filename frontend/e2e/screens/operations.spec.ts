@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '../watch'
 import {
   apiGet,
   apiUrl,
@@ -543,3 +544,57 @@ test.describe('A period that starts from today', () => {
     )
   })
 })
+
+const NEEDS_LOCATION = [
+  { path: '/waste', action: 'log waste' },
+  { path: '/inventory', action: 'count or adjust stock' },
+  { path: '/sales', action: 'record a sale' },
+]
+
+test.describe('With every location chosen, an action that needs one says so beside it', () => {
+  for (const { path, action } of NEEDS_LOCATION) {
+    test(`${path} names the location choice in text and opens it`, async ({ page }) => {
+      await signInAs(page, 'owner')
+      await page.evaluate(() => window.localStorage.setItem('nexus.locationId', ''))
+      await page.goto(path)
+      await settled(page)
+      const sentence = page.getByText(`To ${action}, choose a location in the header.`)
+      await expect(sentence).toBeVisible()
+      await sentence.getByRole('button', { name: 'choose a location' }).click()
+      await expect(page.getByRole('combobox', { name: 'Location' })).toBeFocused()
+    })
+  }
+
+  test('a chosen location shows no such sentence', async ({ page }) => {
+    await signInAs(page, 'owner')
+    await workAtFirstLocation(page)
+    for (const { path } of NEEDS_LOCATION) {
+      await page.goto(path)
+      await settled(page)
+      await expect(page.getByText(/choose a location in the header\.$/)).toHaveCount(0)
+    }
+  })
+})
+
+for (const width of [1440, 390]) {
+  test.describe(`Actions that need a location at ${width} px`, () => {
+    test.use({ viewport: { width, height: 900 } })
+
+    test('Waste, Inventory and Sales say in text where the location is chosen', async ({
+      page,
+    }) => {
+      await signInAs(page, 'owner')
+      await page.evaluate(() => window.localStorage.setItem('nexus.locationId', ''))
+      for (const { path, action } of NEEDS_LOCATION) {
+        await page.goto(path)
+        await settled(page)
+        await expect(page.getByText(`To ${action}, choose a location in the header.`)).toBeVisible()
+        await page.screenshot({
+          path: test.info().outputPath(`${path.slice(1)}-${width}-location-needed.png`),
+          fullPage: true,
+          animations: 'disabled',
+        })
+      }
+    })
+  })
+}

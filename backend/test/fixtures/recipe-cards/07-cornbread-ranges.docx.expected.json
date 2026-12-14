@@ -1,0 +1,50 @@
+{
+  "recipes": [
+    {
+      "name": "Skillet Cornbread",
+      "portions": 10,
+      "items": [
+        {
+          "rawName": "buttermilk",
+          "quantity": 1.3333333333333333,
+          "unit": "cup"
+        },
+        {
+          "rawName": "melted butter",
+          "quantity": 0.3333333333333333,
+          "unit": "cup"
+        },
+        {
+          "rawName": "eggs",
+          "quantity": 2,
+          "unit": ""
+        },
+        {
+          "rawName": "thyme",
+          "quantity": 2,
+          "unit": "sprig"
+        },
+        {
+          "rawName": "cornmeal",
+          "quantity": 1,
+          "unit": "cup"
+        },
+        {
+          "rawName": "self-rising flour",
+          "quantity": 1,
+          "unit": "cup"
+        },
+        {
+          "rawName": "Canola oil",
+          "quantity": 0,
+          "unit": "for frying"
+        },
+        {
+          "rawName": "Salt",
+          "quantity": 0,
+          "unit": "to taste"
+        }
+      ]
+    }
+  ]
+}

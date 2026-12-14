@@ -1,6 +1,7 @@
 'use client'
 
 import { RequireRole } from '@/components/layout/RequireRole'
+import { LocationNeeded } from '@/components/layout/LocationNeeded'
 import { useState } from 'react'
 import {
   Badge,
@@ -22,6 +23,8 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  QueryError,
+  QueryErrorRow,
 } from '@/components/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { wasteService, type WasteIngredient } from '@/lib/api/services'
@@ -34,10 +37,20 @@ import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 
 function WastePage() {
-  const { data: wasteIngredients = [] } = useQuery(queries.wasteIngredients())
+  const {
+    data: wasteIngredients = [],
+    isError: ingredientsFailed,
+    error: ingredientsError,
+    refetch: refetchIngredients,
+  } = useQuery(queries.wasteIngredients())
   const { data: wasteReasons = [] } = useQuery(queries.wasteReasons())
   const [offset, setOffset] = usePageOffset()
-  const { data: page } = useQuery(queries.wasteEntries({ offset, limit: PAGE_SIZE }))
+  const {
+    data: page,
+    isError: entriesFailed,
+    error: entriesError,
+    refetch: refetchEntries,
+  } = useQuery(queries.wasteEntries({ offset, limit: PAGE_SIZE }))
   const entries = page?.data ?? []
   const invalidate = useInvalidate()
   const toast = useToast()
@@ -130,33 +143,45 @@ function WastePage() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {!locationId && <LocationNeeded action="log waste" className="mt-3" />}
           <ul className="mt-3 overflow-hidden rounded-lg border border-border bg-surface shadow-sm">
-            {results.length === 0 && (
-              <li className="px-4 py-3 text-sm text-text-muted">No ingredients found</li>
-            )}
-            {results.map((i) => (
-              <li key={i.id} className="border-b border-border last:border-b-0">
-                <button
-                  type="button"
-                  disabled={!locationId}
-                  title={locationId ? undefined : 'Choose a location in the header first'}
-                  onClick={() => select(i)}
-                  className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-primary-900/20 ${
-                    selected?.id === i.id
-                      ? 'bg-primary-50 font-medium text-primary-900 dark:bg-primary-900/25 dark:text-primary-100'
-                      : ''
-                  }`}
-                >
-                  <span className="font-medium">
-                    {i.name}
-                    {!i.isActive && <span className="ml-2 text-xs text-text-muted">archived</span>}
-                  </span>
-                  <span className={i.onHand > 0 ? 'text-text-muted' : 'text-danger-700'}>
-                    {i.onHand} {i.unit} in stock
-                  </span>
-                </button>
+            {ingredientsFailed ? (
+              <li>
+                <QueryError
+                  title="The ingredients could not be loaded."
+                  error={ingredientsError}
+                  onRetry={refetchIngredients}
+                />
               </li>
-            ))}
+            ) : results.length === 0 ? (
+              <li className="px-4 py-3 text-sm text-text-muted">No ingredients found</li>
+            ) : (
+              results.map((i) => (
+                <li key={i.id} className="border-b border-border last:border-b-0">
+                  <button
+                    type="button"
+                    disabled={!locationId}
+                    title={locationId ? undefined : 'Choose a location in the header first'}
+                    onClick={() => select(i)}
+                    className={`flex w-full items-center justify-between px-4 py-3 text-left text-sm hover:bg-primary-50 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:bg-primary-900/20 ${
+                      selected?.id === i.id
+                        ? 'bg-primary-50 font-medium text-primary-900 dark:bg-primary-900/25 dark:text-primary-100'
+                        : ''
+                    }`}
+                  >
+                    <span className="font-medium">
+                      {i.name}
+                      {!i.isActive && (
+                        <span className="ml-2 text-xs text-text-muted">archived</span>
+                      )}
+                    </span>
+                    <span className={i.onHand > 0 ? 'text-text-muted' : 'text-danger-700'}>
+                      {i.onHand} {i.unit} in stock
+                    </span>
+                  </button>
+                </li>
+              ))
+            )}
           </ul>
         </div>
 
@@ -265,32 +290,41 @@ function WastePage() {
             </TR>
           </THead>
           <TBody>
-            {entries.map((w) => (
-              <TR key={w.id}>
-                <TD className="font-medium">{w.ingredient}</TD>
-                <TD>
-                  {w.qty} {w.unit}
-                </TD>
-                <TD>
-                  <Badge
-                    dot
-                    tone={
-                      w.reason === 'Expired'
-                        ? 'danger'
-                        : w.reason === 'Spoilage'
-                          ? 'warning'
-                          : 'info'
-                    }
-                  >
-                    {w.reason}
-                  </Badge>
-                </TD>
-                <TD className="whitespace-nowrap text-text-muted">{formatDate(w.date)}</TD>
-                <TD className="text-danger-700 font-medium dark:text-danger-100">
-                  {formatMoney(w.value)}
-                </TD>
-              </TR>
-            ))}
+            {entriesFailed ? (
+              <QueryErrorRow
+                colSpan={5}
+                title="The recent entries could not be loaded."
+                error={entriesError}
+                onRetry={refetchEntries}
+              />
+            ) : (
+              entries.map((w) => (
+                <TR key={w.id}>
+                  <TD className="font-medium">{w.ingredient}</TD>
+                  <TD>
+                    {w.qty} {w.unit}
+                  </TD>
+                  <TD>
+                    <Badge
+                      dot
+                      tone={
+                        w.reason === 'Expired'
+                          ? 'danger'
+                          : w.reason === 'Spoilage'
+                            ? 'warning'
+                            : 'info'
+                      }
+                    >
+                      {w.reason}
+                    </Badge>
+                  </TD>
+                  <TD className="whitespace-nowrap text-text-muted">{formatDate(w.date)}</TD>
+                  <TD className="text-danger-700 font-medium dark:text-danger-100">
+                    {formatMoney(w.value)}
+                  </TD>
+                </TR>
+              ))
+            )}
           </TBody>
         </Table>
         <Pager page={page?.pagination} onOffset={setOffset} label="Waste entry pages" />

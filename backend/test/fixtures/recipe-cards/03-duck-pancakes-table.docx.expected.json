@@ -1,0 +1,62 @@
+{
+  "recipes": [
+    {
+      "name": "Duck Pancakes",
+      "yieldQty": 24,
+      "yieldUnit": "pancakes",
+      "items": [],
+      "subRecipes": [
+        {
+          "name": "Pancake Batter",
+          "items": [
+            {
+              "rawName": "All-purpose flour",
+              "quantity": 2,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Whole milk",
+              "quantity": 1.5,
+              "unit": "cup"
+            },
+            {
+              "rawName": "Eggs",
+              "quantity": 3,
+              "unit": "ea"
+            },
+            {
+              "rawName": "Sesame oil",
+              "quantity": 1,
+              "unit": "tbsp"
+            }
+          ]
+        },
+        {
+          "name": "Duck Filling",
+          "items": [
+            {
+              "rawName": "Roast duck meat, shredded",
+              "quantity": 1,
+              "unit": "lb"
+            },
+            {
+              "rawName": "Hoisin sauce",
+              "quantity": 3,
+              "unit": "tbsp"
+            },
+            {
+              "rawName": "Scallions, julienned",
+              "quantity": 1,
+              "unit": "bunch"
+            },
+            {
+              "rawName": "Cucumber, julienned",
+              "quantity": 1,
+              "unit": "ea"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

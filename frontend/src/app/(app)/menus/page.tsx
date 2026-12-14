@@ -9,6 +9,7 @@ import {
   Checkbox,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   RowActions,
@@ -20,6 +21,8 @@ import {
   TR,
   TextField,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import { menusService, type Menu } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
@@ -54,7 +57,7 @@ export default function MenusPage() {
     menu.locations.length === 0 ? worksEverywhere : menu.locations.every((l) => changesHere(l.id))
   const activeLocation = useActiveLocation()
 
-  const { data: menus = [], isLoading } = useQuery(queries.menus())
+  const { data: menus = [], isLoading, isLoadingError, error, refetch } = useQuery(queries.menus())
   const { data: locations = [] } = useQuery(queries.locations())
   const { data: menuItems = [] } = useQuery(queries.menuItems())
 
@@ -62,6 +65,7 @@ export default function MenusPage() {
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<Menu | null>(null)
   const [form, setForm] = useState(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const [pendingDelete, setPendingDelete] = useState<Menu | null>(null)
 
   function openCreate() {
@@ -136,7 +140,9 @@ export default function MenusPage() {
 
       <PendingReview type="menu" />
 
-      {!isLoading && menus.length === 0 ? (
+      {isLoadingError ? (
+        <QueryError title="The menus could not be loaded." error={error} onRetry={refetch} />
+      ) : !isLoading && menus.length === 0 ? (
         <EmptyState
           title={activeLocation.name ? `No menus at ${activeLocation.name} yet` : 'No menus yet'}
           hint="A menu groups the items a location serves, and reports what they cost together."
@@ -225,12 +231,11 @@ export default function MenusPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={editing ? `Edit: ${editing.name}` : 'New menu'}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button
               onClick={() => saving.mutate()}
               disabled={saving.isPending || !form.name.trim()}

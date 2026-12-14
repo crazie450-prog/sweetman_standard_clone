@@ -12,6 +12,7 @@ import {
   StatusBadge,
   Table,
   TableEmpty,
+  QueryErrorRow,
   TBody,
   TD,
   TH,
@@ -21,6 +22,8 @@ import {
   PAGE_SIZE,
   Pager,
   usePageOffset,
+  useModalDirty,
+  ModalCancel,
 } from '@/components/ui'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { adminService } from '@/lib/api/services'
@@ -30,6 +33,8 @@ import { serverMessage } from '@/lib/api/error'
 import { formatDateTime } from '@/lib/utils/format'
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
+import { differs } from '@/lib/utils/differs'
+import { describeReading } from '@/lib/utils/model-reading'
 
 function JobDetails({ id, onClose }: { id: string; onClose: () => void }) {
   const qc = useQueryClient()
@@ -44,6 +49,12 @@ function JobDetails({ id, onClose }: { id: string; onClose: () => void }) {
     setSyncedFor(version)
     setDraft(job.payload)
   }
+  useModalDirty(
+    !!job &&
+      job.status === 'requires_review' &&
+      version === syncedFor &&
+      differs(draft, job.payload)
+  )
 
   const editable = job?.status === 'requires_review'
 
@@ -104,6 +115,12 @@ function JobDetails({ id, onClose }: { id: string; onClose: () => void }) {
         <div>
           <dt className="text-text-muted">Uploaded to last update</dt>
           <dd className="font-medium">{job.duration}</dd>
+        </div>
+        <div className="sm:col-span-2">
+          <dt className="text-text-muted">Reading</dt>
+          <dd data-testid="model-reading" className="font-medium">
+            {job.reading ? describeReading(job.reading) : 'No model reading recorded'}
+          </dd>
         </div>
         <div className="sm:col-span-2">
           <dt className="text-text-muted">Processing attempts</dt>
@@ -203,7 +220,7 @@ function JobDetails({ id, onClose }: { id: string; onClose: () => void }) {
             {save.isPending ? 'Saving…' : 'Save corrections'}
           </Button>
         )}
-        <Button onClick={onClose}>Close</Button>
+        <ModalCancel onClick={onClose}>Close</ModalCancel>
       </div>
     </>
   )
@@ -216,7 +233,13 @@ export default function AdminQueuePage() {
     ...queries.adminQueueSummary(),
     refetchInterval: (query) => ((query.state.data?.processing ?? 0) > 0 ? 1500 : 5000),
   })
-  const { data: page, isLoading } = useQuery({
+  const {
+    data: page,
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery({
     ...queries.adminQueue({ offset, limit: PAGE_SIZE }),
     refetchInterval: (query) =>
       (summary?.processing ?? 0) > 0 ||
@@ -298,7 +321,15 @@ export default function AdminQueuePage() {
         </THead>
         <TBody>
           {isLoading && <TableEmpty colSpan={6}>Loading queue…</TableEmpty>}
-          {!isLoading && adminQueue.length === 0 && (
+          {isLoadingError && (
+            <QueryErrorRow
+              colSpan={6}
+              title="The processing queue could not be loaded."
+              error={error}
+              onRetry={refetch}
+            />
+          )}
+          {!isLoading && !isLoadingError && adminQueue.length === 0 && (
             <TableEmpty colSpan={6}>No processing jobs yet.</TableEmpty>
           )}
           {!isLoading &&

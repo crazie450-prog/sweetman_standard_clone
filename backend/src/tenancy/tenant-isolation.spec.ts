@@ -6,7 +6,7 @@ import { configWith } from '../../test/config'
 
 const raw = new PrismaClient({
   adapter: new PrismaPg({
-    connectionString: configWith().getOrThrow('DATABASE_URL', { infer: true }),
+    connectionString: configWith().getOrThrow('DATABASE_SYSTEM_URL', { infer: true }),
   }),
 })
 const db = raw.$extends(tenantExtension)

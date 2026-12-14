@@ -4,6 +4,7 @@ import { Logger } from 'nestjs-pino'
 import type { ErrorReporterService } from '../../observability/error-reporter.service'
 import type { TenantContext } from '../../tenancy/tenant-context'
 import { conflictingColumns, type PrismaFailureMeta } from '../utils/duplicate'
+import { maskedPath } from '../../observability/log-context'
 
 const BUSY_CODES = new Set(['55P03', '40P01', '40001'])
 
@@ -119,13 +120,26 @@ export class ValidationFailed extends HttpException {
   }
 }
 
+function namedDetails(value: unknown): ErrorDetail[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const named = value.filter(
+    (d): d is ErrorDetail =>
+      typeof d === 'object' &&
+      d !== null &&
+      typeof (d as { field?: unknown }).field === 'string' &&
+      typeof (d as { message?: unknown }).message === 'string',
+  )
+  return named.length ? named.map(({ field, message }) => ({ field, message })) : undefined
+}
+
 function httpFailure(exception: unknown): Failure | null {
   if (!(exception instanceof HttpException)) return null
   const status = exception.getStatus()
   const body = exception.getResponse()
-  const details = exception instanceof ValidationFailed ? exception.details : undefined
   if (typeof body === 'string') return { status, code: statusCode(status), message: body }
-  const b = (body ?? {}) as { code?: unknown; message?: unknown }
+  const b = (body ?? {}) as { code?: unknown; message?: unknown; details?: unknown }
+  const details =
+    exception instanceof ValidationFailed ? exception.details : namedDetails(b.details)
   const code = typeof b.code === 'string' ? b.code : statusCode(status)
   if (Array.isArray(b.message)) {
     const messages = b.message.filter((m): m is string => typeof m === 'string')
@@ -169,9 +183,12 @@ export class GlobalExceptionFilter implements ExceptionFilter {
   }
 
   private unexpected(exception: unknown, req: Request): Failure {
-    this.logger.error({ err: exception, path: req.url, method: req.method }, 'Unhandled exception')
+    this.logger.error(
+      { err: exception, path: maskedPath(req.url), method: req.method },
+      'Unhandled exception',
+    )
     this.reporter?.notify(exception, {
-      path: req.url,
+      path: maskedPath(req.url),
       method: req.method,
       organizationId: (req as Request & { tenant?: TenantContext }).tenant?.organizationId,
     })

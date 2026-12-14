@@ -20,8 +20,5 @@ export function dayIn(zone?: string, at = new Date()): string {
   }
 }
 
-export const dayOf = (value: string): string =>
-  /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : isoDay(new Date(value))
-
 export const endsBeforeBegins = (period: { from?: string; to?: string }): boolean =>
   Boolean(period.from && period.to && period.from > period.to)

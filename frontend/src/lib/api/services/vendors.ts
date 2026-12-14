@@ -1,5 +1,7 @@
 import { api } from '../client'
 import type {
+  DeliverySchedule,
+  DeliveryScheduleInput,
   Invoice,
   Page,
   PageParams,
@@ -17,6 +19,15 @@ export const vendorsService = {
   update: (id: string, payload: Partial<VendorInput>): Promise<Vendor> =>
     api.patch<Vendor>(`/api/vendors/${id}`, payload),
   remove: (id: string): Promise<unknown> => api.delete(`/api/vendors/${id}`),
+  schedules: (): Promise<DeliverySchedule[]> =>
+    api.get<DeliverySchedule[]>('/api/vendors/schedules'),
+  saveSchedule: (
+    vendorId: string,
+    locationId: string,
+    payload: DeliveryScheduleInput
+  ): Promise<unknown> => api.put(`/api/vendors/${vendorId}/schedules/${locationId}`, payload),
+  removeSchedule: (vendorId: string, locationId: string): Promise<unknown> =>
+    api.delete(`/api/vendors/${vendorId}/schedules/${locationId}`),
   spend: (): Promise<VendorSpendPoint[]> => api.get<VendorSpendPoint[]>('/api/vendors/spend'),
 }
 

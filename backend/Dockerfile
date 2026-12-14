@@ -1,21 +1,23 @@
 # Nexus API: the deployment image.
 # Multi-stage build: dependencies and compilation stay out of the runtime layer.
 
-FROM node:22-alpine AS deps
+FROM node:24-alpine AS deps
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 
-FROM node:22-alpine AS build
+FROM node:24-alpine AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 # The Prisma client is emitted into src/generated, so it must exist before compilation
 RUN npx prisma generate && npm run build
 
-FROM node:22-alpine AS runtime
+FROM node:24-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
+# pdfimages and pdftotext take the photos and the text out of an uploaded PDF
+RUN apk add --no-cache poppler-utils
 # The container applies its own migrations before serving, so the image ships
 # the Prisma CLI, the schema, the migrations and the config that hands the CLI
 # its URL. `migrate deploy` takes an advisory lock, so parallel replicas wait

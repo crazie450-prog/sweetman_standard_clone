@@ -1,3 +1,5 @@
+import { ConfigService } from '@nestjs/config'
+import type { AppConfig } from '../config/env.validation'
 import { MailerService, maskedAddress } from './mailer.service'
 import { configWith } from '../../test/config'
 
@@ -190,5 +192,22 @@ describe('MailerService', () => {
     expect(maskedAddress('@example.com')).toBe('***')
     expect(maskedAddress('no-at-sign')).toBe('***')
     expect(maskedAddress('chef@example.com')).toBe('c***@example.com')
+  })
+
+  test('a reset link is shown to the manager who asked only outside production, and only when no email went out', () => {
+    build({ APP_ENV: 'development' })
+    expect(mailer.resetLinkForCaller('t0k3n', false)).toBe(
+      'https://nexus.example/reset-password?token=t0k3n',
+    )
+    expect(mailer.resetLinkForCaller('t0k3n', true)).toBeNull()
+    // Production settings are read as they are, without the checks that also want live providers
+    const production = (env: Record<string, string>) =>
+      new MailerService(
+        Object.assign(new ConfigService({ FRONTEND_ORIGIN: 'https://nexus.example', ...env }), {
+          skipProcessEnv: true,
+        }) as unknown as AppConfig,
+      )
+    expect(production({ APP_ENV: 'production' }).resetLinkForCaller('t0k3n', false)).toBeNull()
+    expect(production({ NODE_ENV: 'production' }).resetLinkForCaller('t0k3n', false)).toBeNull()
   })
 })

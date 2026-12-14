@@ -8,6 +8,7 @@ export type Recipe = {
   portions: number
   nested: number
   unpriced: number
+  unmeasured: number
   location: { id: string; name: string } | null
   updatedAt: string
 }

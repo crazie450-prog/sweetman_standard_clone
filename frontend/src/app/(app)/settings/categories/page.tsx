@@ -3,7 +3,15 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { RequireRole } from '@/components/layout/RequireRole'
-import { Button, Card, ConfirmDialog, PageHeader, TextField, useToast } from '@/components/ui'
+import {
+  Button,
+  Card,
+  ConfirmDialog,
+  PageHeader,
+  QueryError,
+  TextField,
+  useToast,
+} from '@/components/ui'
 import { categoriesService, type Category, type CategoryKind } from '@/lib/api/services'
 import { serverMessage } from '@/lib/api/error'
 import { useInvalidate } from '@/lib/api/useInvalidate'
@@ -30,7 +38,13 @@ function Section({
 }) {
   const invalidate = useInvalidate()
   const toast = useToast()
-  const { data: categories = [], isLoading } = useQuery(queries.categories(kind))
+  const {
+    data: categories = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.categories(kind))
   const [name, setName] = useState('')
   const [renaming, setRenaming] = useState<Category | null>(null)
   const [newName, setNewName] = useState('')
@@ -96,6 +110,8 @@ function Section({
       <div className="mt-4">
         {isLoading ? (
           <p className="text-sm text-text-muted">Loading…</p>
+        ) : isLoadingError ? (
+          <QueryError title="The categories could not be loaded." error={error} onRetry={refetch} />
         ) : categories.length === 0 ? (
           <p className="text-sm text-text-muted">No categories yet.</p>
         ) : (

@@ -1,3 +1,5 @@
+import { modelReading } from './model-reading'
+import { createHash } from 'node:crypto'
 import {
   BadRequestException,
   ConflictException,
@@ -12,6 +14,7 @@ import type { DocumentStatus } from '../../generated/prisma/client'
 import { dayKey, endOfDay, recordedAt, startOfDay } from '../../common/utils/calendar'
 import { zoneOf } from '../../tenancy/organization-zone'
 import { PrismaService } from '../../prisma/prisma.service'
+import { receiveAgainstOrders } from '../../rules/orders'
 import { componentMeasure } from '../../rules/recipes'
 import { assertLocationOpen, soleLocation } from '../../rules/locations'
 import { menuNameFrom, reviewedPayload, storedPayload } from './payload.schema'
@@ -25,11 +28,12 @@ import {
   worksAt,
 } from '../../tenancy/tenant-context'
 import { lockKey, serialized, type Serial } from '../../common/utils/serialize'
-import { assertReferencesOwned } from '../../tenancy/references'
-import { money, num, numOrNull } from '../../common/utils/decimal'
+import { assertCategoryKind, assertReferencesOwned } from '../../tenancy/references'
+import { money, num, numOrNull, rate } from '../../common/utils/decimal'
 import type {
   DocumentType,
   ExtractionPayload,
+  InvoiceLine,
   InvoicePayload,
   MenuPayload,
   RecipeLine,
@@ -37,12 +41,34 @@ import type {
   SalesPayload,
   SubRecipe,
 } from './extraction'
+import { readableFileName, READABLE_FORMATS } from './extraction'
 import { DocumentsQueue } from './documents.queue'
 import { splitPrep } from './prep'
-import { readMeasure } from './measures'
+import { isAmountPhrase, mayBeLeftOut, plainAmount, readMeasure, withoutAmount } from './measures'
+import {
+  assertCatalogued,
+  nameableUnit,
+  ownUnitCode,
+  ownUnitLabel,
+  ownUnitLock,
+  ownUnits,
+} from '../../rules/units'
 import { UnitsService } from '../units/units.service'
-import { conversionRules, CostingService, type RulesFor } from '../../costing/costing.service'
-import { bridgedConversion, dimensionOf, isConvertible, normalizeUnit } from '../../costing/units'
+import {
+  conversionRules,
+  CostingService,
+  recipeCostsAt,
+  type RulesFor,
+} from '../../costing/costing.service'
+import {
+  bridgedConversion,
+  convertQuantity,
+  dimensionOf,
+  isBuiltInUnit,
+  isConvertible,
+  isMeasureName,
+  normalizeUnit,
+} from '../../costing/units'
 import { dishCost } from '../../costing/costing.core'
 import {
   catalogueLock,
@@ -57,8 +83,22 @@ import {
   sameKitchen,
   refuseTakenInKitchen,
 } from '../../rules/names'
-import { costHere, deliveryPrice } from '../ingredients/pricing'
-import { anyOf, DishBook, IngredientBook, key, Parking } from './names'
+import { costHere, deliveryPrice, tooFine } from '../ingredients/pricing'
+import { assertPaperNew, invoiceNumberLock } from '../../rules/invoices'
+import { quantityTooFine } from '../../rules/stock'
+import { refuseSalesNameTaken, salesNamesBound, salesNameTaken } from '../../rules/menus'
+import {
+  anyOf,
+  DishBook,
+  IngredientBook,
+  key,
+  Parking,
+  sameWord,
+  spellings,
+  WEAK_MATCHES,
+  type Match,
+  type MatchKind,
+} from './names'
 import { Delivery } from './delivery'
 import { ValidationFailed } from '../../common/filters/http-exception.filter'
 import { pageOf, pageWindow } from '../../common/dto/pagination.dto'
@@ -79,7 +119,6 @@ export const tooLarge = () =>
   new PayloadTooLargeException({ code: 'FILE_TOO_LARGE', message: 'File exceeds 15 MB' })
 const MAX_NAME_BYTES = 200
 const APPLY_TIMEOUT_MS = 30_000
-const ACCEPTED = /\.(pdf|jpe?g|png|webp|avif|xlsx|docx?|csv|json)$/i
 const APPLIED = new Set<string>(['confirmed', 'partially_processed'])
 
 const EVERY_LOCATION_KINDS = new Set<string>(['recipe', 'menu'])
@@ -95,13 +134,15 @@ type Settled = {
   unmapped?: number | string
   unconverted?: number | string
   credits?: number | string
+  charges?: number | string
 }
 type Seal = (tx: Serial, counts: Settled) => Promise<void>
 
 function settledAs(counts: Settled): DocumentStatus {
   return Number(counts.unmapped ?? 0) > 0 ||
     Number(counts.unconverted ?? 0) > 0 ||
-    Number(counts.credits ?? 0) > 0
+    Number(counts.credits ?? 0) > 0 ||
+    Number(counts.charges ?? 0) > 0
     ? 'partially_processed'
     : 'confirmed'
 }
@@ -109,7 +150,7 @@ function settledAs(counts: Settled): DocumentStatus {
 const namesIn = (payload: ExtractionPayload | null): string[] => {
   if (!payload) return []
   if (payload.kind === 'invoice') {
-    const received = payload.items.filter((i) => i.quantity >= 0 && lineMoney(i) >= 0)
+    const received = payload.items.filter((i) => !isCharge(i) && !isCredit(i))
     return [...new Set(received.map((i) => i.rawName.trim()).filter(Boolean))]
   }
   if (payload.kind === 'recipe') {
@@ -126,23 +167,142 @@ const namesIn = (payload: ExtractionPayload | null): string[] => {
 
 const ownLines = (payload: RecipePayload): RecipeLine[] => {
   const recipes = [payload, ...(payload.subRecipes ?? [])]
-  const inside = new Set(recipes.map((r) => key(r.name ?? '')))
+  const inside = new Set(recipes.map((r) => sameWord(r.name ?? '')))
   return recipes.flatMap((r) =>
     (r.items ?? []).filter((line) => {
-      const named = key(line.rawName)
-      return named === key(r.name ?? '') || !inside.has(named)
+      const named = sameWord(line.rawName)
+      return named === sameWord(r.name ?? '') || !inside.has(named)
     }),
   )
 }
 
 const lineMoney = (line: InvoicePayload['items'][number]) => {
   const stated = line.lineTotal
-  if (stated === undefined || !Number.isFinite(stated)) return money(line.quantity * line.unitPrice)
+  if (stated === undefined || !Number.isFinite(stated))
+    return money(line.quantity * (line.unitPrice ?? 0))
   return money(line.quantity < 0 ? -Math.abs(stated) : stated)
 }
 
 const invoiceTotal = (items: InvoicePayload['items']) =>
   money(items.reduce((sum, line) => sum + lineMoney(line), 0))
+
+const isCharge = (line: InvoiceLine) => line.kind === 'charge'
+
+const isCredit = (line: InvoiceLine) =>
+  line.kind === 'credit' || (!isCharge(line) && (line.quantity < 0 || lineMoney(line) < 0))
+
+const unitPriceOf = (line: InvoiceLine) =>
+  line.unitPrice ?? (line.quantity === 0 ? 0 : rate(lineMoney(line) / line.quantity))
+
+const lineCalled = (line: InvoiceLine, index: number) =>
+  `${line.rawName.trim()} (line ${index + 1})`
+
+function priceRefusal(line: InvoiceLine, index: number) {
+  if (line.unitPrice !== undefined) return null
+  if (line.priceUnit && convertQuantity(1, line.unit, line.priceUnit) === null)
+    return {
+      code: 'PRICE_UNIT_UNCONVERTIBLE',
+      message: `${lineCalled(line, index)} is priced per ${line.priceUnit}, and its quantity is in ${line.unit || 'no unit'}: a price per ${line.priceUnit} is not applied to the whole line; enter the price per ${line.unit || 'unit'} the paper means, or the quantity in ${line.priceUnit}`,
+      line: index,
+      field: 'unitPrice',
+    }
+  if (line.lineTotal === undefined)
+    return {
+      code: 'LINE_PRICE_MISSING',
+      message: `${lineCalled(line, index)} states neither a unit price nor a line total; enter the price the paper states`,
+      line: index,
+      field: 'unitPrice',
+    }
+  return null
+}
+
+const weighed = (unit: string) => {
+  const kind = dimensionOf(unit)
+  return kind === 'mass' || kind === 'volume'
+}
+
+const unitRequired = (
+  line: InvoiceLine,
+  index: number,
+  ingredient: { name: string; unit: string },
+) => ({
+  code: 'UNIT_REQUIRED',
+  message: `${lineCalled(line, index)} states no unit, and ${ingredient.name} is counted in ${ingredient.unit}: a quantity with no unit is not received as ${ingredient.unit}; write the unit the paper states`,
+  line: index,
+  field: 'unit',
+})
+
+const MATCHED_BY: Record<MatchKind, string> = {
+  sku: 'its code',
+  vendorProduct: "the vendor's name for it",
+  name: 'its name',
+  alias: 'a name mapped to it earlier',
+  plural: 'a plural or singular spelling of its name',
+  prep: 'its name without the preparation',
+}
+
+function matchRefusal(line: InvoiceLine, index: number, match: Match | null, pick?: string) {
+  if (!match || isCharge(line) || isCredit(line)) return null
+  if (match.conflict)
+    return pick === match.ingredient.id || pick === match.conflict.id
+      ? null
+      : {
+          code: 'MATCH_CONFLICT',
+          message: `${lineCalled(line, index)} carries code ${line.sku?.trim() ?? ''}, which is ${match.ingredient.name}, and its name reads as ${match.conflict.name}; choose which of the two this line is`,
+          line: index,
+          field: 'rawName',
+        }
+  if (!WEAK_MATCHES.has(match.via) || pick === match.ingredient.id) return null
+  return {
+    code: 'MATCH_NOT_ACCEPTED',
+    message: `${lineCalled(line, index)} reads as ${match.ingredient.name} through ${MATCHED_BY[match.via]}; accept that match, or map the line to the ingredient it means`,
+    line: index,
+    field: 'rawName',
+  }
+}
+
+export type AcceptedMatch = { line: number; ingredientId: string }
+
+const picksOf = (accepted?: AcceptedMatch[]) =>
+  new Map((accepted ?? []).map((a) => [a.line, a.ingredientId] as const))
+
+const chosen = (match: Match | null, pick?: string) =>
+  match?.conflict && pick === match.conflict.id ? match.conflict : (match?.ingredient ?? null)
+
+type MatchedIngredient = { id: string; name: string; unit: string }
+
+export type LineMatch = {
+  line: number
+  ingredient: MatchedIngredient | null
+  via: MatchKind | null
+  conflict: MatchedIngredient | null
+  needsAccept: boolean
+}
+
+const matchedOf = (i: MatchedIngredient): MatchedIngredient => ({
+  id: i.id,
+  name: i.name,
+  unit: i.unit,
+})
+
+const lineMatch = (line: InvoiceLine, index: number, match: Match | null): LineMatch => ({
+  line: index,
+  ingredient: match ? matchedOf(match.ingredient) : null,
+  via: match?.via ?? null,
+  conflict: match?.conflict ? matchedOf(match.conflict) : null,
+  needsAccept: matchRefusal(line, index, match) !== null,
+})
+
+const ownedName = (name: string, dish: string, taken: (name: string) => boolean) => {
+  const base = sameWord(dish) === sameWord(name) ? name : `${name} (${dish.trim()})`
+  if (base !== name && !taken(base)) return base
+  let n = 2
+  while (taken(`${base} (${n})`)) n++
+  return `${base} (${n})`
+}
+
+const withinCent = (a: number, b: number) =>
+  Math.abs(Math.round(money(a) * 100) - Math.round(money(b) * 100)) <= 1
 
 export interface UploadedMulterFile {
   originalname: string
@@ -154,8 +314,19 @@ export interface UploadedMulterFile {
 /* ===== Service ===== */
 
 export interface ConfirmOptions {
-  createMissing?: boolean
+  createNames?: NewIngredient[]
   recipesInFile?: Set<string>
+  unreviewed?: Set<string>
+  acceptedPriceJumps?: number[]
+  acceptedMatches?: AcceptedMatch[]
+}
+
+export type UnitCarry = {
+  ingredientId: string | null
+  name: string
+  unit: string
+  base: string
+  known: boolean
 }
 
 export type ReviewIssue = {
@@ -165,10 +336,15 @@ export type ReviewIssue = {
   part?: number | null
   line?: number
   field?: string
+  carry?: UnitCarry
 }
 
 const NEW_RECIPE = 'recipe-being-confirmed'
-const PRICE_JUMP = 10
+const PRICE_JUMP = 2
+
+function severalDishes(name: string, places: string[]) {
+  return `${name.trim()} is a separate dish at ${places.join(' and ')}, and a menu for every location cannot tell which one it means; upload this menu with the location chosen in the header, or give the dish a name of its own`
+}
 
 function stockUnitFor(unit: string): string {
   const written = normalizeUnit(unit)
@@ -180,16 +356,26 @@ function stockUnitFor(unit: string): string {
   return written.slice(0, 20)
 }
 
-const addable = (line: { rawName: string; quantity: number; unit: string }) =>
-  line.quantity > 0 && dimensionOf(line.unit) !== null && line.rawName.trim() !== ''
+const STOCK_UNITS = ['kg', 'l', 'ea']
 
-function newStockUnits(lines: RecipeLine[]) {
+function stockChoices(units: { unit: string }[], orgUnits: ReadonlySet<string>): string[] {
+  const measured = [
+    ...new Set(units.filter((u) => !orgUnits.has(u.unit)).map((u) => stockUnitFor(u.unit))),
+  ]
+  return measured.length > 0 ? measured : STOCK_UNITS
+}
+
+const addable = (line: { rawName: string; quantity: number }) =>
+  line.quantity > 0 && line.rawName.trim() !== ''
+
+function newStockUnits(lines: RecipeLine[], orgUnits: ReadonlySet<string> = new Set()) {
   const stated = new Map<string, string>()
   const sized = new Map<string, string>()
   for (const written of lines) {
     const { line, note, unmeasured } = readMeasure(written)
     if (unmeasured || !line.unit.trim()) continue
-    const stock = splitPrep(line.rawName).name.toLowerCase()
+    if (orgUnits.has(normalizeUnit(line.unit)) || dimensionOf(line.unit) === null) continue
+    const stock = sameWord(splitPrep(line.rawName).name)
     const into = note ? sized : stated
     if (!into.has(stock)) into.set(stock, stockUnitFor(line.unit))
   }
@@ -197,7 +383,113 @@ function newStockUnits(lines: RecipeLine[]) {
   return stated
 }
 
+export type NewIngredient = { name: string; unit: string; categoryId?: string | null }
+
+export type NewName = {
+  rawName: string
+  name: string
+  unit: string | null
+  units?: string[]
+  at: { part: number | null; line: number }[]
+}
+
+type Wanted = { name: string; unit: string; categoryId: string | null }
+
+const productOf = (rawName: string) => splitPrep(withoutAmount(rawName)).name
+
+const invoiceUnitFor = (unit: string) => (dimensionOf(unit) === null ? null : stockUnitFor(unit))
+
+function wantedBy(
+  entries: NewIngredient[] | undefined,
+  keyOf: (name: string) => string,
+  nameOf: (name: string) => string,
+) {
+  const out = new Map<string, Wanted>()
+  for (const entry of entries ?? []) {
+    const k = keyOf(entry.name)
+    if (!k || out.has(k)) continue
+    out.set(k, {
+      name: nameOf(entry.name).trim(),
+      unit: entry.unit.trim() ? normalizeUnit(entry.unit) : '',
+      categoryId: entry.categoryId || null,
+    })
+  }
+  return out
+}
+
+const invoiceWanted = (entries?: NewIngredient[]) => wantedBy(entries, sameWord, (name) => name)
+
+const recipeWanted = (entries?: NewIngredient[]) =>
+  wantedBy(entries, (name) => sameWord(productOf(name)), productOf)
+
+const unitNotChosen = (rawName: string, name: string, line: number, part?: number | null) => ({
+  code: 'INGREDIENT_UNIT_REQUIRED',
+  message: `${rawName.trim()} (line ${line + 1}) is to be added as ${name}, and no unit is chosen for it; choose kg, l or ea for ${name} before it is added`,
+  ...(part !== undefined && { part }),
+  line,
+  field: 'rawName',
+})
+
+function namesFound(
+  found: {
+    rawName: string
+    name: string
+    unit: string | null
+    units?: string[]
+    part: number | null
+    line: number
+  }[],
+): NewName[] {
+  const out = new Map<string, NewName>()
+  for (const f of found) {
+    const k = f.rawName.trim().toLowerCase()
+    const known = out.get(k)
+    if (known) {
+      known.at.push({ part: f.part, line: f.line })
+      if (f.units?.length) known.units = [...new Set([...(known.units ?? []), ...f.units])]
+    } else
+      out.set(k, {
+        rawName: f.rawName.trim(),
+        name: f.name,
+        unit: f.unit,
+        ...(f.units && { units: [...new Set(f.units)] }),
+        at: [{ part: f.part, line: f.line }],
+      })
+  }
+  return [...out.values()]
+}
+
+const unitNotCarried = ({ ingredientId, name, unit, base }: UnitCarry) =>
+  `${name} is ${ingredientId ? `counted in ${base} and` : `new, counted in ${base}, and`} has no "${unit}"; add how much one "${unit}" is in ${base}`
+
 const partOf = (fileName: string) => Number(/\((\d+)\/\d+\)$/.exec(fileName)?.[1] ?? 0)
+
+/* A line the reading marked for review (see line-checks.ts): it is shown amber with the reason, until the line is
+ * edited. It does not block the confirmation; it asks the reviewer to look at the paper. */
+export function paperChecks(payload: ExtractionPayload): ReviewIssue[] {
+  const marked = (check: string | undefined, line: number, part?: number | null): ReviewIssue[] =>
+    check
+      ? [
+          {
+            severity: 'warning',
+            code: 'LINE_TO_CHECK',
+            field: 'rawName',
+            message: `Check this line against the paper: ${check}`,
+            line,
+            ...(part !== undefined && { part }),
+          },
+        ]
+      : []
+  if (payload.kind === 'recipe')
+    return [
+      ...payload.items.flatMap((l, i) => marked(l.check, i, null)),
+      ...(payload.subRecipes ?? []).flatMap((sub, part) =>
+        sub.items.flatMap((l, i) => marked(l.check, i, part)),
+      ),
+    ]
+  if (payload.kind === 'invoice') return payload.items.flatMap((l, i) => marked(l.check, i))
+  return []
+}
 
 function issueOf(e: HttpException): Omit<ReviewIssue, 'severity'> {
   const body = e.getResponse()
@@ -251,6 +543,13 @@ export class DocumentsService {
         where,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         ...pageWindow(query),
+        include: {
+          extractions: {
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: 1,
+            select: { reusedFrom: true },
+          },
+        },
       }),
       this.prisma.client.document.count({ where }),
     ])
@@ -266,6 +565,7 @@ export class DocumentsService {
           uploadedAt: d.createdAt.toISOString(),
           status: d.status,
           error: d.status === 'failed' ? d.error : null,
+          reusedFrom: d.extractions[0]?.reusedFrom ?? null,
           part:
             parts.length > 1
               ? { index: parts.indexOf(d.id) + 1, of: parts.length, group: parts[0] }
@@ -309,11 +609,14 @@ export class DocumentsService {
   async detail(id: string) {
     const doc = await this.prisma.client.document.findUnique({
       where: { id },
-      include: { extractions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 } },
+      include: { extractions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] } },
     })
     if (!doc)
       throw new NotFoundException({ code: 'DOCUMENT_NOT_FOUND', message: 'Document not found' })
-    const payload = storedPayload(doc.extractions[0]?.payload)
+    const payload = await this.countedInOwnUnits(
+      doc.organizationId,
+      storedPayload(doc.extractions[0]?.payload),
+    )
     return {
       id: doc.id,
       file: doc.fileName,
@@ -321,10 +624,18 @@ export class DocumentsService {
       status: doc.status,
       error: doc.error,
       uploadedAt: doc.createdAt.toISOString(),
+      reusedFrom: doc.extractions[0]?.reusedFrom ?? null,
+      reading: modelReading(doc.extractions),
       extraction: payload,
       unresolved: await this.unresolvedNames(doc.organizationId, payload, doc.locationId),
       unconverted: await this.unconvertedLines(doc.organizationId, payload, doc.locationId),
       priceJumps: await this.priceJumps(doc.organizationId, payload, doc.locationId),
+      matches:
+        payload?.kind === 'invoice'
+          ? (await this.invoiceLines(doc.organizationId, payload)).map(({ line, index, match }) =>
+              lineMatch(line, index, match),
+            )
+          : [],
       siblings: ((await this.siblingsOf([doc.fileKey])).get(doc.fileKey) ?? [])
         .filter((d) => d.id !== doc.id)
         .map((d) => ({ id: d.id, file: d.fileName, status: d.status })),
@@ -336,6 +647,15 @@ export class DocumentsService {
     if (!doc)
       throw new NotFoundException({ code: 'DOCUMENT_NOT_FOUND', message: 'Document not found' })
     await assertReferencesOwned(this.prisma.client, { ingredientId })
+    // Mapping is open to staff because it is part of reviewing a document, so it reaches only the names
+    // that document carries; the organization's name lists as a whole are a manager's to curate.
+    const name = (rawName ?? '').trim().toLowerCase()
+    if (name && !namesIn(await this.latestPayload(doc.id)).some((n) => n.toLowerCase() === name)) {
+      throw new BadRequestException({
+        code: 'NAME_NOT_ON_DOCUMENT',
+        message: 'That name is not on this document',
+      })
+    }
     await this.bindOn(doc.id, doc.organizationId, rawName, ingredientId)
     return this.detail(id)
   }
@@ -424,17 +744,21 @@ export class DocumentsService {
     own: string,
   ) {
     const found = await this.prisma.client.recipe.findMany({
-      where: { organizationId, name: anyOf(rawNames), ...sameKitchen(locationId) },
-      orderBy: { locationId: { sort: 'asc', nulls: 'last' } },
+      where: {
+        organizationId,
+        name: anyOf(rawNames.flatMap(spellings)),
+        ...sameKitchen(locationId),
+      },
+      orderBy: [{ locationId: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
       select: { id: true, name: true, yieldAmount: true, yieldUnit: true },
     })
     const byName = new Map<string, (typeof found)[number]>()
     for (const recipe of found) {
-      if (key(recipe.name) !== key(own) && !byName.has(key(recipe.name))) {
-        byName.set(key(recipe.name), recipe)
+      if (sameWord(recipe.name) !== sameWord(own) && !byName.has(sameWord(recipe.name))) {
+        byName.set(sameWord(recipe.name), recipe)
       }
     }
-    return (rawName: string) => byName.get(key(rawName)) ?? null
+    return (rawName: string) => byName.get(sameWord(rawName)) ?? null
   }
 
   async unresolvedNames(
@@ -477,6 +801,37 @@ export class DocumentsService {
     return out
   }
 
+  private async countedInOwnUnits(
+    organizationId: string,
+    payload: ExtractionPayload | null,
+  ): Promise<ExtractionPayload | null> {
+    if (payload?.kind !== 'recipe') return payload
+    const orgUnits = await ownUnits(this.prisma.client, organizationId)
+    const lines = ownLines(payload)
+    const unstated = (line: RecipeLine) =>
+      !(line.quantity > 0) && orgUnits.has(readMeasure(line, orgUnits).line.unit)
+    if (!lines.some(unstated)) return payload
+    const [book, conversions] = await Promise.all([
+      IngredientBook.read(this.prisma.client, organizationId, lines),
+      conversionRules(this.prisma.client, organizationId),
+    ])
+    const counted = (line: RecipeLine): RecipeLine => {
+      if (!unstated(line)) return line
+      const named = readMeasure(line, orgUnits).line
+      const { ingredient } = book.prepared(line.rawName)
+      return ingredient && isConvertible(named.unit, ingredient.unit, conversions(ingredient.id))
+        ? { ...line, quantity: named.quantity, amountMissing: undefined }
+        : line
+    }
+    return {
+      ...payload,
+      items: payload.items.map(counted),
+      ...(payload.subRecipes && {
+        subRecipes: payload.subRecipes.map((sub) => ({ ...sub, items: sub.items.map(counted) })),
+      }),
+    }
+  }
+
   async unconvertedLines(
     organizationId: string,
     payload: ExtractionPayload | null,
@@ -487,10 +842,11 @@ export class DocumentsService {
     const lines = ownLines(payload)
     if (lines.length === 0) return []
     const names = lines.map((line) => line.rawName)
-    const [book, conversions, nested] = await Promise.all([
+    const [book, conversions, nested, orgUnits] = await Promise.all([
       IngredientBook.read(this.prisma.client, organizationId, lines),
       conversionRules(this.prisma.client, organizationId),
       this.nestedRecipes(organizationId, locationId, names, payload.name ?? ''),
+      ownUnits(this.prisma.client, organizationId),
     ])
     const out: {
       rawName: string
@@ -502,7 +858,8 @@ export class DocumentsService {
     for (const line of lines) {
       const { ingredient } = book.prepared(line.rawName)
       const from = line.unit.trim()
-      if (!ingredient || !from || dimensionOf(from) === null || nested(line.rawName)) continue
+      if (!ingredient || !from || dimensionOf(from, orgUnits) === null || nested(line.rawName))
+        continue
       if (isConvertible(from, ingredient.unit, conversions(ingredient.id))) continue
       if (out.some((o) => o.ingredientId === ingredient.id && o.from === normalizeUnit(from)))
         continue
@@ -517,24 +874,30 @@ export class DocumentsService {
     return out
   }
 
-  private async invoiceLines(organizationId: string, payload: InvoicePayload) {
+  private async invoiceLines(
+    organizationId: string,
+    payload: InvoicePayload,
+    picks: ReadonlyMap<number, string> = new Map(),
+  ) {
     const vendorId = await this.statedVendor(organizationId, payload)
     const [book, conversions] = await Promise.all([
       IngredientBook.read(this.prisma.client, organizationId, payload.items, vendorId),
       conversionRules(this.prisma.client, organizationId),
     ])
     return payload.items.map((line, index) => {
-      const ingredient = book.find(line.rawName, line.sku)
-      const credit = line.quantity < 0 || lineMoney(line) < 0
+      const match = isCharge(line) ? null : book.find(line.rawName, line.sku)
+      const ingredient = chosen(match, picks.get(index))
+      const credit = isCharge(line) || isCredit(line)
       const received =
         ingredient && !credit && line.unit
           ? bridgedConversion(line.quantity, line.unit, ingredient.unit, conversions(ingredient.id))
           : null
-      return { line, index, ingredient, credit, reaches: !line.unit || received !== null }
+      return { line, index, match, ingredient, credit, reaches: !line.unit || received !== null }
     })
   }
 
   private async unconvertedOnInvoice(organizationId: string, payload: InvoicePayload) {
+    const orgUnits = await ownUnits(this.prisma.client, organizationId)
     const out: {
       rawName: string
       ingredientId: string
@@ -546,7 +909,7 @@ export class DocumentsService {
       organizationId,
       payload,
     )) {
-      if (!ingredient || credit || reaches || dimensionOf(line.unit) === null) continue
+      if (!ingredient || credit || reaches || dimensionOf(line.unit, orgUnits) === null) continue
       const from = normalizeUnit(line.unit)
       if (out.some((o) => o.ingredientId === ingredient.id && o.from === from)) continue
       out.push({
@@ -564,6 +927,28 @@ export class DocumentsService {
     organizationId: string,
     payload: ExtractionPayload | null,
     locationId: string | null,
+    picks: ReadonlyMap<number, string> = new Map(),
+  ) {
+    return (await this.pricedLines(organizationId, payload, locationId, picks))
+      .flatMap((p) => (p.stated === null ? [] : [{ ...p, stated: p.stated }]))
+      .filter(
+        ({ stated, now }) => now > 0 && !(stated / now < PRICE_JUMP && now / stated < PRICE_JUMP),
+      )
+      .map(({ line, index, ingredient, stated, now }) => ({
+        line: index,
+        rawName: line.rawName.trim(),
+        ingredient: ingredient.name,
+        stated: money(stated),
+        now: money(now),
+        unit: ingredient.unit,
+      }))
+  }
+
+  private async pricedLines(
+    organizationId: string,
+    payload: ExtractionPayload | null,
+    locationId: string | null,
+    picks: ReadonlyMap<number, string> = new Map(),
   ) {
     if (payload?.kind !== 'invoice' || payload.items.length === 0) return []
     const vendorId = await this.statedVendor(organizationId, payload)
@@ -572,8 +957,10 @@ export class DocumentsService {
       conversionRules(this.prisma.client, organizationId),
     ])
     const found = payload.items.flatMap((line, index) => {
-      const ingredient = book.find(line.rawName, line.sku)
-      return ingredient ? [{ line, index, ingredient }] : []
+      const ingredient = chosen(book.find(line.rawName, line.sku), picks.get(index))
+      return ingredient && !isCharge(line) && line.kind !== 'credit'
+        ? [{ line, index, ingredient }]
+        : []
     })
     if (found.length === 0) return []
     const settings = locationId
@@ -583,12 +970,12 @@ export class DocumentsService {
         })
       : []
     const out: {
-      line: number
-      rawName: string
-      ingredient: string
-      stated: number
+      line: (typeof found)[number]['line']
+      index: number
+      ingredient: (typeof found)[number]['ingredient']
+      received: number
+      stated: number | null
       now: number
-      unit: string
     }[] = []
     for (const { line, index, ingredient } of found) {
       const received = bridgedConversion(
@@ -598,9 +985,8 @@ export class DocumentsService {
         conversions(ingredient.id),
       )
       if (received === null || received <= 0) continue
-      const paid = line.lineTotal ?? line.quantity * line.unitPrice
-      if (!(paid > 0)) continue
-      const stated = paid / received
+      const paid = line.lineTotal ?? line.quantity * (line.unitPrice ?? 0)
+      const stated = paid > 0 ? paid / received : null
       const now = costHere({
         costPerUnit: ingredient.costPerUnit,
         perLocation: settings.flatMap((s) =>
@@ -609,16 +995,7 @@ export class DocumentsService {
             : [],
         ),
       })
-      if (!(now > 0)) continue
-      if (stated / now < PRICE_JUMP && now / stated < PRICE_JUMP) continue
-      out.push({
-        line: index,
-        rawName: line.rawName.trim(),
-        ingredient: ingredient.name,
-        stated: money(stated),
-        now: money(now),
-        unit: ingredient.unit,
-      })
+      out.push({ line, index, ingredient, received, stated, now })
     }
     return out
   }
@@ -641,11 +1018,10 @@ export class DocumentsService {
       })
     }
     if (!file) throw new BadRequestException({ code: 'FILE_REQUIRED', message: 'file is required' })
-    if (!ACCEPTED.test(file.originalname)) {
+    if (!readableFileName(file.originalname)) {
       throw new BadRequestException({
         code: 'FILE_TYPE_UNSUPPORTED',
-        message:
-          'Unsupported file type: PDF, JPG, PNG, WEBP, AVIF, XLSX, DOC, DOCX, CSV and JSON can be read',
+        message: `Unsupported file type: ${READABLE_FORMATS.slice(0, -1).join(', ')} and ${READABLE_FORMATS.at(-1)} can be read`,
       })
     }
     if (Buffer.byteLength(file.originalname) > MAX_NAME_BYTES) {
@@ -660,6 +1036,12 @@ export class DocumentsService {
       EVERY_LOCATION_KINDS.has(type) && !ctx.locationId && changesHere(null)
         ? null
         : requireLocation()
+    const fingerprint = createHash('sha256').update(file.buffer).digest('hex')
+    const earlier = await this.prisma.client.document.findMany({
+      where: { organizationId: ctx.organizationId, fingerprint },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, fileName: true, createdAt: true, status: true },
+    })
     const fileKey = `documents/${ctx.organizationId}/${Date.now()}-${file.originalname}`
     await this.storage.put(fileKey, file.buffer, file.mimetype)
 
@@ -672,27 +1054,41 @@ export class DocumentsService {
         fileName: file.originalname,
         mimeType: file.mimetype,
         size: file.size,
+        fingerprint,
         status: 'queued',
         uploadedById: ctx.userId,
       },
     })
     await this.queued(doc.id)
-    return { id: doc.id, status: doc.status }
+    return {
+      id: doc.id,
+      status: doc.status,
+      duplicateOf: earlier.map((d) => ({
+        id: d.id,
+        file: d.fileName,
+        uploadedAt: d.createdAt.toISOString(),
+        status: d.status,
+      })),
+    }
   }
 
-  private async queued(id: string) {
+  private async queued(id: string, fresh = false) {
     let jobId: string
     try {
-      jobId = await this.queue.enqueue(id)
+      jobId = await this.queue.enqueue(id, fresh)
     } catch (error) {
       this.logger.error(`document ${id} could not be queued: ${(error as Error).message}`)
-      await this.prisma.client.document.update({
-        where: { id },
+      const { count } = await this.prisma.client.document.updateMany({
+        where: {
+          id,
+          OR: [{ status: 'queued' }, { status: 'processing', extractions: { none: {} } }],
+        },
         data: {
           status: 'failed',
           error: 'The processing queue could not be reached; retry the document in a moment',
         },
       })
+      if (count === 0) return
       throw new ServiceUnavailableException(
         'The document is saved, but the processing queue could not be reached; retry it in a moment',
       )
@@ -734,6 +1130,28 @@ export class DocumentsService {
     return { id, status: 'queued' }
   }
 
+  async readAgain(id: string) {
+    const doc = await this.prisma.client.document.findUnique({
+      where: { id },
+      include: { extractions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 } },
+    })
+    if (!doc)
+      throw new NotFoundException({ code: 'DOCUMENT_NOT_FOUND', message: 'Document not found' })
+    const notReused = new ConflictException({
+      code: 'DOCUMENT_NOT_REUSED',
+      message:
+        'Only a document waiting for review whose reading was reused from an earlier upload of the same file is read again',
+    })
+    if (doc.status !== 'requires_review' || !doc.extractions[0]?.reusedFrom) throw notReused
+    const claimed = await this.prisma.client.document.updateMany({
+      where: { id, status: 'requires_review' },
+      data: { status: 'queued', error: null },
+    })
+    if (claimed.count === 0) throw notReused
+    await this.queued(id, true)
+    return { id, status: 'queued' }
+  }
+
   async remove(id: string) {
     const doc = await this.prisma.client.document.findUnique({ where: { id } })
     if (!doc)
@@ -756,6 +1174,14 @@ export class DocumentsService {
     const shared = await this.prisma.client.document.count({ where: { fileKey: doc.fileKey } })
     if (shared === 0) await this.storage.remove(doc.fileKey)
     return { id, deleted: true }
+  }
+
+  private async assertNewIngredients(entries: NewIngredient[] = []) {
+    for (const entry of entries) if (entry.unit.trim()) assertCatalogued(entry.unit)
+    const categories = [...new Set(entries.flatMap((e) => (e.categoryId ? [e.categoryId] : [])))]
+    await assertReferencesOwned(this.prisma.client, { categoryId: categories })
+    for (const categoryId of categories)
+      await assertCategoryKind(this.prisma.client, categoryId, 'ingredient')
   }
 
   async confirm(id: string, override?: ExtractionPayload, options: ConfirmOptions = {}) {
@@ -792,9 +1218,30 @@ export class DocumentsService {
           'Nothing was read on this document, so there is nothing to apply; add its lines in the review, or delete it',
       })
     }
+    await this.assertNewIngredients(options.createNames)
+    const picks = picksOf(options.acceptedMatches)
+    if (payload.kind === 'invoice') {
+      const refused = (await this.invoiceLines(doc.organizationId, payload, picks))
+        .map(({ line, index, match }) => matchRefusal(line, index, match, picks.get(index)))
+        .find((r) => r !== null)
+      if (refused) throw new BadRequestException(refused)
+    }
+    const accepted = new Set(options.acceptedPriceJumps ?? [])
+    const jump = (await this.priceJumps(doc.organizationId, payload, doc.locationId, picks)).find(
+      (j) => !accepted.has(j.line),
+    )
+    if (jump)
+      throw new BadRequestException({
+        code: 'PRICE_JUMP_NOT_ACCEPTED',
+        message: `${jump.rawName} on line ${jump.line + 1} is priced at ${jump.stated} per ${jump.unit}, where this location pays ${jump.now} per ${jump.unit}; accept the price of that line, or correct it`,
+        line: jump.line,
+        field: 'unitPrice',
+      })
     const recipesInFile =
       options.recipesInFile ??
-      (payload.kind === 'recipe' ? await this.recipesWaitingBeside(doc) : undefined)
+      (payload.kind === 'recipe'
+        ? await this.recipesWaitingBeside(doc.fileKey, [doc.id])
+        : undefined)
 
     const claimed = await this.prisma.client.document.updateMany({
       where: { id, status: 'requires_review' },
@@ -840,20 +1287,20 @@ export class DocumentsService {
     return { id, status, ...summary }
   }
 
-  private async recipesWaitingBeside(doc: { id: string; fileKey: string }) {
+  private async recipesWaitingBeside(fileKey: string, besides: string[]) {
     const waiting = await this.prisma.client.document.findMany({
       where: {
-        fileKey: doc.fileKey,
+        fileKey,
         type: 'recipe',
         status: 'requires_review',
-        NOT: { id: doc.id },
+        id: { notIn: besides },
       },
       include: { extractions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 } },
     })
     const names = new Set<string>()
     for (const d of waiting) {
       const read = storedPayload(d.extractions[0]?.payload)
-      if (read?.kind === 'recipe' && read.name.trim()) names.add(key(read.name))
+      if (read?.kind === 'recipe' && read.name.trim()) names.add(sameWord(read.name))
     }
     return names
   }
@@ -866,15 +1313,22 @@ export class DocumentsService {
     if (!doc)
       throw new NotFoundException({ code: 'DOCUMENT_NOT_FOUND', message: 'Document not found' })
     const stated = override ?? storedPayload(doc.extractions[0]?.payload)
-    if (!stated) return { issues: [] as ReviewIssue[] }
+    const issues: ReviewIssue[] = []
+    const newNames: NewName[] = []
+    const matches: LineMatch[] = []
+    const picks = picksOf(options.acceptedMatches)
+    const answer = () => ({ issues, newNames, matches })
+    if (!stated) return answer()
     let payload: ExtractionPayload
     try {
       payload = reviewedPayload(stated, doc.type)
+      await assertLocationOpen(this.prisma.client, doc.locationId)
+      await this.assertNewIngredients(options.createNames)
     } catch (e) {
       if (!(e instanceof HttpException)) throw e
-      return { issues: [{ severity: 'error', ...issueOf(e) }] as ReviewIssue[] }
+      issues.push({ severity: 'error', ...issueOf(e) })
+      return answer()
     }
-    const issues: ReviewIssue[] = []
     if (payload.kind !== 'recipe' && payload.items.length === 0) {
       issues.push({
         severity: 'error',
@@ -884,8 +1338,9 @@ export class DocumentsService {
             ? 'No dish was read on this report. Sales are recorded by dish sold, and a report of totals by category (food, beverages, tax) names no dish to record; add the dishes sold, or delete it'
             : 'Nothing was read on this document; add its lines, or delete it',
       })
-      return { issues }
+      return answer()
     }
+    issues.push(...paperChecks(payload))
     const zone = await zoneOf(this.prisma, doc.organizationId)
     const dated = (stated: string | undefined, field: string, paper: string) => {
       if (!stated) {
@@ -905,12 +1360,12 @@ export class DocumentsService {
       }
     }
     if (payload.kind === 'recipe') {
-      issues.push(
-        ...(await this.recipeIssues(doc.organizationId, doc.locationId, payload, {
-          ...options,
-          recipesInFile: await this.recipesWaitingBeside(doc),
-        })),
-      )
+      const read = await this.recipeIssues(doc.organizationId, doc.locationId, payload, {
+        ...options,
+        recipesInFile: await this.recipesWaitingBeside(doc.fileKey, [doc.id]),
+      })
+      newNames.push(...read.newNames)
+      issues.push(...read.issues)
     }
     if (payload.kind === 'invoice') {
       const vendorName = payload.vendorName?.trim() || null
@@ -921,7 +1376,7 @@ export class DocumentsService {
           })
         : null
       try {
-        await this.assertPaperNew(this.prisma.client, doc.organizationId, {
+        await assertPaperNew(this.prisma.client, doc.organizationId, {
           number: payload.number,
           vendorId: vendor?.id ?? null,
           vendorName,
@@ -936,7 +1391,7 @@ export class DocumentsService {
           severity: 'warning',
           code: 'VENDOR_MISSING',
           message:
-            'No vendor was read: the invoice is recorded with no vendor, its lines are not read in a vendor catalogue, and its number is not checked against earlier papers; enter the vendor',
+            'No vendor was read: the invoice is recorded with no vendor, its lines are not read in a vendor catalogue, and its number is checked only against other papers with no vendor; enter the vendor',
           field: 'vendorName',
         })
       else if (!vendor)
@@ -946,28 +1401,52 @@ export class DocumentsService {
           message: `${vendorName} is not one of your vendors: the invoice is recorded under that name with no vendor, so its lines are not read in a vendor catalogue and their prices name no vendor; add the vendor, or correct the name to one you have`,
           field: 'vendorName',
         })
-      for (const { line, index, ingredient, credit, reaches } of await this.invoiceLines(
+      payload.items.forEach((line, index) => {
+        const refused = priceRefusal(line, index)
+        if (refused) issues.push({ severity: 'error', ...refused })
+      })
+      const listed = invoiceWanted(options.createNames)
+      const unknown: Parameters<typeof namesFound>[0] = []
+      for (const { line, index, match, ingredient, credit, reaches } of await this.invoiceLines(
         doc.organizationId,
         payload,
+        picks,
       )) {
-        if (!ingredient && !credit && options.createMissing && addable(line))
-          issues.push({
-            severity: 'warning',
-            code: 'INGREDIENT_ADDED',
-            message: `${line.rawName.trim()} is not in the catalogue and will be added, counted in ${stockUnitFor(line.unit)}, at the price this line states`,
-            line: index,
-            field: 'rawName',
-          })
-        else if (!ingredient && !credit)
-          issues.push({
-            severity: 'warning',
-            code: 'INVOICE_LINE_UNMAPPED',
-            message: options.createMissing
-              ? `${line.rawName.trim()} is not in the catalogue, and with no unit of measure it is not added: the line is recorded on the invoice but receives no stock; give it a unit, or map it below`
-              : `${line.rawName.trim()} is not in the catalogue: the line is recorded on the invoice but receives no stock; map it below to receive it`,
-            line: index,
-            field: 'rawName',
-          })
+        matches.push(lineMatch(line, index, match))
+        const refused = matchRefusal(line, index, match, picks.get(index))
+        if (refused) issues.push({ severity: 'error', ...refused })
+        if (!ingredient && !credit) {
+          if (line.rawName.trim())
+            unknown.push({
+              rawName: line.rawName,
+              name: line.rawName.trim(),
+              unit: invoiceUnitFor(line.unit),
+              part: null,
+              line: index,
+            })
+          const wanted = addable(line) ? listed.get(sameWord(line.rawName)) : undefined
+          if (wanted && !wanted.unit)
+            issues.push({ severity: 'error', ...unitNotChosen(line.rawName, wanted.name, index) })
+          else if (wanted && !line.unit && weighed(wanted.unit))
+            issues.push({ severity: 'error', ...unitRequired(line, index, wanted) })
+          else if (wanted)
+            issues.push({
+              severity: 'warning',
+              code: 'INGREDIENT_ADDED',
+              message: `${line.rawName.trim()} is not in the catalogue and will be added, counted in ${wanted.unit}, at the price this line states`,
+              line: index,
+              field: 'rawName',
+            })
+          else
+            issues.push({
+              severity: 'warning',
+              code: 'INVOICE_LINE_UNMAPPED',
+              message: `${line.rawName.trim()} is not in the catalogue: the line is recorded on the invoice but receives no stock; map it below, or tick it under New ingredients, to receive it`,
+              line: index,
+              field: 'rawName',
+            })
+        } else if (ingredient && !credit && !line.unit && weighed(ingredient.unit))
+          issues.push({ severity: 'error', ...unitRequired(line, index, ingredient) })
         else if (ingredient && !credit && !reaches)
           issues.push({
             severity: 'error',
@@ -980,14 +1459,79 @@ export class DocumentsService {
             field: 'unit',
           })
       }
-      for (const jump of await this.priceJumps(doc.organizationId, payload, doc.locationId)) {
+      newNames.push(...namesFound(unknown))
+      for (const fine of await this.pricedLines(
+        doc.organizationId,
+        payload,
+        doc.locationId,
+        picks,
+      )) {
+        if (quantityTooFine(fine.received))
+          issues.push({
+            severity: 'warning',
+            code: 'QUANTITY_TOO_FINE',
+            message: `${fine.line.quantity} ${fine.line.unit} of ${fine.line.rawName.trim()} is ${fine.received} ${fine.ingredient.unit}, finer than the thousandth of a ${fine.ingredient.unit} stock is kept to; count ${fine.ingredient.name} in a smaller unit`,
+            line: fine.index,
+            field: 'quantity',
+          })
+        if (
+          fine.line.unitPrice === undefined &&
+          fine.stated !== null &&
+          !priceRefusal(fine.line, fine.index)
+        )
+          issues.push({
+            severity: 'warning',
+            code: 'PRICE_FROM_TOTAL',
+            message: `${fine.line.rawName.trim()} states only a total, so it is priced at ${rate(fine.stated)} per ${fine.ingredient.unit}: the total divided by the ${fine.received} ${fine.ingredient.unit} received`,
+            line: fine.index,
+            field: 'unitPrice',
+          })
+        if (fine.stated === null || !tooFine(fine.stated)) continue
         issues.push({
           severity: 'warning',
+          code: 'PRICE_TOO_FINE',
+          message: `${fine.line.rawName.trim()} comes to ${fine.stated.toPrecision(3)} per ${fine.ingredient.unit}, and prices are kept to four decimals, so ${fine.ingredient.name} is priced at ${rate(fine.stated)}; price it in a larger unit`,
+          line: fine.index,
+          field: 'unitPrice',
+        })
+      }
+      for (const jump of await this.priceJumps(
+        doc.organizationId,
+        payload,
+        doc.locationId,
+        picks,
+      )) {
+        issues.push({
+          severity: 'error',
           code: 'PRICE_FAR_FROM_USUAL',
-          message: `${jump.rawName} at ${jump.stated} per ${jump.unit}, where this location pays ${jump.now}; check the quantity, unit and price`,
+          message: `${jump.rawName} at ${jump.stated} per ${jump.unit}, where this location pays ${jump.now} per ${jump.unit}; check the quantity, unit and price, and accept this line if the price is right`,
           line: jump.line,
           field: 'unitPrice',
         })
+      }
+      payload.items.forEach((line, index) => {
+        if (line.lineTotal === undefined || line.unitPrice === undefined) return
+        const computed = money(line.quantity * line.unitPrice)
+        const stated = lineMoney(line)
+        if (withinCent(computed, stated)) return
+        issues.push({
+          severity: 'warning',
+          code: 'LINE_ARITHMETIC',
+          message: `${line.rawName.trim()}: ${line.quantity} at ${line.unitPrice} comes to ${computed.toFixed(2)}, and the line states a total of ${stated.toFixed(2)}; check the quantity, the unit price and the total`,
+          line: index,
+          field: 'lineTotal',
+        })
+      })
+      const printed = payload.total
+      if (printed !== undefined && printed !== null) {
+        const sum = invoiceTotal(payload.items)
+        if (!withinCent(sum, printed))
+          issues.push({
+            severity: 'warning',
+            code: 'INVOICE_TOTAL_MISMATCH',
+            message: `The lines add up to ${sum.toFixed(2)}, and the invoice prints a total of ${printed.toFixed(2)}; check for a line that is missing, repeated or misread`,
+            field: 'total',
+          })
       }
     }
     if (payload.kind === 'sales') {
@@ -1065,18 +1609,18 @@ export class DocumentsService {
           message: `A menu named ${menuName} already exists where you cannot change it; give this menu another name`,
           field: 'name',
         })
-      const onBooks = new Map<string, { price: unknown; locationId: string | null }>()
-      for (const m of await this.prisma.client.menuItem.findMany({
-        where: {
-          organizationId: doc.organizationId,
-          name: anyOf(payload.items.map((d) => d.name ?? '').filter((n) => n.trim())),
-          ...sameKitchen(doc.locationId),
-        },
-        select: { name: true, price: true, locationId: true },
-      })) {
-        if (!onBooks.has(key(m.name)) || m.locationId === doc.locationId)
-          onBooks.set(key(m.name), m)
-      }
+      const onBooks = await this.menuDishes(
+        this.prisma.client,
+        doc.organizationId,
+        payload.items.map((d) => d.name ?? ''),
+        doc.locationId,
+      )
+      const salesNames = await salesNamesBound(
+        this.prisma.client,
+        doc.organizationId,
+        payload.items.map((d) => d.name ?? ''),
+        doc.locationId,
+      )
       const listed = new Set<string>()
       payload.items.forEach((dish, line) => {
         if (!dish.name?.trim()) {
@@ -1101,7 +1645,29 @@ export class DocumentsService {
           return
         }
         listed.add(named)
-        const kept = onBooks.get(named)
+        const several = onBooks.several.get(named)
+        if (several) {
+          issues.push({
+            severity: 'error',
+            code: 'DISH_AT_SEVERAL_LOCATIONS',
+            message: severalDishes(dish.name, several),
+            line,
+            field: 'name',
+          })
+          return
+        }
+        const kept = onBooks.found.get(named)
+        const boundName = kept ? undefined : salesNames.get(named)
+        if (boundName) {
+          issues.push({
+            severity: 'error',
+            code: 'NAME_IS_SALES_NAME',
+            message: salesNameTaken(boundName),
+            line,
+            field: 'name',
+          })
+          return
+        }
         if (kept && money(Number(kept.price)) !== money(dish.price))
           issues.push({
             severity: 'warning',
@@ -1121,7 +1687,7 @@ export class DocumentsService {
           })
       })
     }
-    return { issues }
+    return answer()
   }
 
   private async recipeIssues(
@@ -1129,13 +1695,13 @@ export class DocumentsService {
     locationId: string | null,
     payload: RecipePayload,
     options: ConfirmOptions,
-  ): Promise<ReviewIssue[]> {
+  ): Promise<{ issues: ReviewIssue[]; newNames: NewName[] }> {
     let plan: Awaited<ReturnType<DocumentsService['planRecipe']>>
     try {
       plan = await this.planRecipe(organizationId, locationId, payload, options)
     } catch (e) {
       if (!(e instanceof HttpException)) throw e
-      return [{ severity: 'error', ...issueOf(e) }]
+      return { issues: [{ severity: 'error', ...issueOf(e) }], newNames: [] }
     }
     const issues: ReviewIssue[] = []
     const error = (
@@ -1143,7 +1709,17 @@ export class DocumentsService {
       code: string,
       field: string,
       message: string,
-    ) => issues.push({ severity: 'error', code, message, part: at.part, line: at.line, field })
+      carry?: UnitCarry,
+    ) =>
+      issues.push({
+        severity: 'error',
+        code,
+        message,
+        part: at.part,
+        line: at.line,
+        field,
+        ...(carry && { carry }),
+      })
 
     for (const n of plan.notYetConfirmed)
       error(
@@ -1152,65 +1728,141 @@ export class DocumentsService {
         'rawName',
         `${n.rawName} is a recipe of this file still waiting for review; confirm the whole file with Confirm all, or confirm ${n.rawName} first`,
       )
-    for (const u of plan.unmapped)
-      error(
-        u.at,
-        'INGREDIENT_UNMAPPED',
-        'rawName',
-        `${u.rawName.trim()} is not in the catalogue; map it to an ingredient, or let the names that reach no ingredient be added`,
-      )
+    const warn = (
+      at: { part: number | null; line: number },
+      code: string,
+      field: string,
+      message: string,
+      carry?: UnitCarry,
+    ) =>
+      issues.push({
+        severity: 'warning',
+        code,
+        message,
+        part: at.part,
+        line: at.line,
+        field,
+        ...(carry && { carry }),
+      })
+    const keptNote = 'it is kept with no quantity and adds nothing to the cost until it is set'
     const phrased = new Set<string>()
     for (const p of plan.phrases) {
       phrased.add(`${p.at.part}:${p.at.line}`)
-      error(
+      warn(
         p.at,
         'UNIT_NOT_A_UNIT',
         'unit',
-        `"${p.written}" is not a unit of measure; choose a unit from the list`,
+        p.own
+          ? `"${p.written}" is a unit of this organization, and a new ingredient is counted in a unit of measure; ${keptNote}, or choose a unit for ${p.rawName}`
+          : `"${p.written}" is not a unit of measure; ${keptNote}, or choose a unit from the list`,
       )
     }
-    const { unconverted, unmeasured } = plan.unreached(plan.conversions)
+    const { unconverted, uncarried, uncosted, unmeasured } = plan.unreached(plan.conversions)
+    const carried = new Set<string>()
+    for (const u of uncarried) {
+      carried.add(`${u.at.part}:${u.at.line}`)
+      warn(
+        u.at,
+        'UNIT_NOT_CARRIED',
+        'unit',
+        `${unitNotCarried(u.carry)}; until then ${keptNote}`,
+        u.carry,
+      )
+    }
+    for (const u of uncosted) {
+      carried.add(`${u.at.part}:${u.at.line}`)
+      warn(
+        u.at,
+        'UNIT_NOT_CARRIED',
+        'unit',
+        `"${u.carry.unit}": kept with no quantity, so it adds nothing to the cost; to cost it, add how much one "${u.carry.unit}" is in ${u.carry.base}`,
+        u.carry,
+      )
+    }
+    for (const u of plan.leftOut)
+      warn(
+        u.at,
+        'LINE_LEFT_OUT',
+        'rawName',
+        `${u.rawName} (${u.phrase}) is not in the catalogue and has no quantity, so it is left out of the recipe; map it, or tick it under New ingredients, to keep it`,
+      )
+    for (const u of plan.nameless)
+      warn(
+        u.at,
+        'LINE_LEFT_OUT',
+        'rawName',
+        'This line names nothing, so it is left out of the recipe',
+      )
     for (const u of unconverted) {
       if (phrased.has(`${u.at.part}:${u.at.line}`)) continue
+      carried.add(`${u.at.part}:${u.at.line}`)
       const written = u.line.unit.trim()
-      error(
+      warn(
         u.at,
         'UNIT_NOT_CONVERTIBLE',
         'unit',
         !written
-          ? `${u.name} is counted in ${u.unit}; give this line a unit`
+          ? `${u.name} is counted in ${u.unit} and this line has no unit; ${keptNote}`
           : u.isNew
-            ? `${u.name} is new and will be counted in ${u.unit}, as another line states it, and ${written} does not convert to ${u.unit}; state its lines in units of one kind`
-            : `${u.name} is counted in ${u.unit}, and ${written} does not convert to it; record a conversion, or choose a unit of the same kind`,
+            ? `${u.name} is new and will be counted in ${u.unit}, and ${written} does not convert to it; ${keptNote}, or choose another unit for it`
+            : `${u.name} is counted in ${u.unit}, and ${written} does not convert to it; ${keptNote}, or record a conversion`,
       )
     }
-    for (const u of unmeasured) error(u.at, 'COMPONENT_UNIT_INVALID', 'unit', u.message)
+    for (const u of unmeasured)
+      warn(
+        u.at,
+        'COMPONENT_UNIT_INVALID',
+        'unit',
+        `${u.message}; until then it is kept with no amount`,
+      )
 
     for (const draft of plan.drafts) {
       const clash = await this.prisma.client.recipe.findFirst({
-        where: { organizationId, name: sameName(draft.name), ...sameKitchen(locationId) },
-        select: { location: { select: { name: true } } },
+        where: { organizationId, name: anyOf(spellings(draft.name)), ...sameKitchen(locationId) },
+        orderBy: { name: 'asc' },
+        select: { name: true, location: { select: { name: true } } },
       })
       if (clash)
         issues.push({
           severity: 'error',
           code: 'NAME_TAKEN',
-          message: `${draft.name} is already a recipe ${clash.location ? `at ${clash.location.name}` : 'of the whole organization'}; rename it, or delete this document`,
+          message: `${clash.name} is already a recipe ${clash.location ? `at ${clash.location.name}` : 'of the whole organization'}; rename it, or delete this document`,
           part: draft.part,
           field: 'name',
         })
     }
-    for (const l of plan.leftOut)
+    for (const draft of plan.drafts) {
+      if (draft.renamedFrom)
+        issues.push({
+          severity: 'warning',
+          code: 'SUB_RECIPE_RENAMED',
+          message: draft.takenAt
+            ? `${draft.renamedFrom} is already a recipe ${draft.takenAt}; this one is filed as ${draft.name}`
+            : `${draft.renamedFrom} is listed twice in this recipe; this one is filed as ${draft.name}`,
+          part: draft.part,
+          field: 'name',
+        })
+      if (draft.yieldDropped)
+        issues.push({
+          severity: 'warning',
+          code: 'YIELD_INCOMPLETE',
+          message: `${draft.yieldDropped}; a yield needs both an amount and a unit`,
+          part: draft.part,
+          field: 'yield',
+        })
+    }
+    for (const stock of plan.missing.values())
       issues.push({
         severity: 'warning',
-        code: 'LINE_LEFT_OUT',
-        message: `"${l.phrase}" with no quantity, and ${l.rawName} is not in the catalogue yet: the line is left out of the recipe; add the ingredient, or give the line a quantity and a unit, to keep it`,
-        part: l.at.part,
-        line: l.at.line,
+        code: 'INGREDIENT_ADDED',
+        message: `${stock.name} is not in the catalogue and will be added, counted in ${stock.unit}, without a price yet`,
+        part: stock.at.part,
+        line: stock.at.line,
         field: 'rawName',
       })
     for (const p of plan.allLines)
-      if (p.unmeasured)
+      if (carried.has(`${p.at.part}:${p.at.line}`)) continue
+      else if (p.unmeasured)
         issues.push({
           severity: 'warning',
           code: 'QUANTITY_UNMEASURED',
@@ -1231,7 +1883,12 @@ export class DocumentsService {
     for (const draft of plan.drafts)
       draft.items.forEach((written, line) => {
         const text = written.quantityText?.trim()
-        if (text && text !== String(written.quantity))
+        const plain = text ? plainAmount(text) : null
+        if (
+          text &&
+          text !== String(written.quantity) &&
+          !(plain !== null && Math.abs(plain - written.quantity) < 0.01)
+        )
           issues.push({
             severity: 'warning',
             code: 'QUANTITY_AS_WRITTEN',
@@ -1241,7 +1898,19 @@ export class DocumentsService {
             field: 'quantity',
           })
       })
-    return issues
+    return {
+      issues,
+      newNames: namesFound(
+        plan.unknown.map((u) => ({
+          rawName: u.rawName,
+          name: u.name,
+          unit: u.unit,
+          units: u.units,
+          part: u.at.part,
+          line: u.at.line,
+        })),
+      ),
+    }
   }
 
   async fileUnits(id: string) {
@@ -1263,14 +1932,16 @@ export class DocumentsService {
       return read?.kind === 'recipe' ? [read] : []
     })
     const inFile = new Set(
-      recipes.flatMap((r) => [r.name, ...(r.subRecipes ?? []).map((sub) => sub.name)]).map(key),
+      recipes
+        .flatMap((r) => [r.name, ...(r.subRecipes ?? []).map((sub) => sub.name)])
+        .map(sameWord),
     )
     const lines = recipes.flatMap((r) => [
       ...r.items,
       ...(r.subRecipes ?? []).flatMap((sub) => sub.items ?? []),
     ])
     const { organizationId, locationId } = doc
-    const [book, conversions, nestedOf] = await Promise.all([
+    const [book, conversions, nestedOf, orgUnits] = await Promise.all([
       IngredientBook.read(this.prisma.client, organizationId, lines),
       conversionRules(this.prisma.client, organizationId),
       this.nestedRecipes(
@@ -1279,6 +1950,7 @@ export class DocumentsService {
         lines.map((l) => l.rawName),
         '',
       ),
+      ownUnits(this.prisma.client, organizationId),
     ])
     type Row = {
       key: string
@@ -1286,15 +1958,26 @@ export class DocumentsService {
       ingredientId: string | null
       unit: string
       written: Map<string, number>
+      phrases: Set<string>
     }
     const newUnit = newStockUnits(lines)
     const rows = new Map<string, Row>()
     for (const written of lines) {
-      const { line, unmeasured } = readMeasure(written)
-      const unit = normalizeUnit(line.unit)
-      if (unmeasured || !unit || dimensionOf(unit) === null || inFile.has(key(line.rawName)))
-        continue
+      const { line, unmeasured, note } = readMeasure(written, orgUnits)
+      if (inFile.has(sameWord(line.rawName))) continue
+      const stated = normalizeUnit(line.unit)
+      const known = !unmeasured && !!stated && dimensionOf(stated, orgUnits) !== null
+      const phrase = known
+        ? ''
+        : unmeasured
+          ? note && isAmountPhrase(note)
+            ? normalizeUnit(note)
+            : ''
+          : stated
+      const unit = known ? stated : phrase
+      if (!unit || (!known && (!nameableUnit(unit) || isMeasureName(unit)))) continue
       const { ingredient } = book.prepared(line.rawName)
+      if (!ingredient && !known) continue
       const nested = nestedOf(line.rawName)
       if (
         nested &&
@@ -1302,24 +1985,30 @@ export class DocumentsService {
       )
         continue
       const product = splitPrep(line.rawName).name
-      const rowKey = ingredient ? ingredient.id : product.toLowerCase()
+      const rowKey = ingredient ? ingredient.id : sameWord(product)
       const row = rows.get(rowKey) ?? {
         key: rowKey,
         name: ingredient?.name ?? product,
         ingredientId: ingredient?.id ?? null,
-        unit: ingredient?.unit ?? newUnit.get(product.toLowerCase()) ?? stockUnitFor(unit),
+        unit:
+          ingredient?.unit ??
+          newUnit.get(sameWord(product)) ??
+          (orgUnits.has(unit) ? STOCK_UNITS[0] : stockUnitFor(unit)),
         written: new Map<string, number>(),
+        phrases: new Set<string>(),
       }
       row.written.set(unit, (row.written.get(unit) ?? 0) + 1)
+      if (!known) row.phrases.add(unit)
       rows.set(rowKey, row)
     }
     const ingredients = [...rows.values()].flatMap((row) => {
       const rules = conversions(row.ingredientId ?? undefined)
       const units = [...row.written.entries()].map(([unit, count]) => ({
         unit,
-        dimension: dimensionOf(unit),
+        dimension: dimensionOf(unit, orgUnits),
         lines: count,
-        reaches: isConvertible(unit, row.unit, rules),
+        reaches: !row.phrases.has(unit) && isConvertible(unit, row.unit, rules),
+        known: !row.phrases.has(unit),
       }))
       if (units.every((u) => u.reaches)) return []
       return [
@@ -1329,7 +2018,7 @@ export class DocumentsService {
           ingredientId: row.ingredientId,
           unit: row.unit,
           unitDimension: dimensionOf(row.unit),
-          choices: row.ingredientId ? [] : [...new Set(units.map((u) => stockUnitFor(u.unit)))],
+          choices: row.ingredientId ? [] : stockChoices(units, orgUnits),
           units,
         },
       ]
@@ -1350,12 +2039,68 @@ export class DocumentsService {
           message: `${added.unit} is not a unit of measure; choose one from the list for ${added.name}`,
         })
     }
+    const measure = (dto.units ?? []).find(isMeasureName)
+    if (measure !== undefined)
+      throw new BadRequestException({
+        code: 'UNIT_NAME_INVALID',
+        message: `${measure} names a kind of measure, not a unit; choose a unit for the lines written in it`,
+      })
+    const named = [
+      ...new Map(
+        (dto.units ?? []).map((label) => [ownUnitCode(label), ownUnitLabel(label)] as const),
+      ).entries(),
+    ].filter(([code]) => !isBuiltInUnit(code))
+    const rules = dto.conversions ?? []
+    const byId = rules.flatMap((rule) => (rule.ingredientId ? [rule.ingredientId] : []))
+    for (const ingredientId of new Set(byId))
+      await assertReferencesOwned(this.prisma.client, { ingredientId })
+    for (const categoryId of new Set(
+      (dto.ingredients ?? []).flatMap((added) => (added.categoryId ? [added.categoryId] : [])),
+    )) {
+      await assertReferencesOwned(this.prisma.client, { categoryId })
+      await assertCategoryKind(this.prisma.client, categoryId, 'ingredient')
+    }
+    const priced = new Map(
+      (byId.length
+        ? await this.prisma.client.ingredient.findMany({
+            where: { id: { in: byId } },
+            select: { id: true, unit: true },
+          })
+        : []
+      ).map((i) => [i.id, i.unit]),
+    )
+    let units = 0
     const made = await serialized(
       this.prisma.client,
-      (dto.ingredients ?? []).flatMap((added) =>
-        nameLock('ingredient', organizationId, added.name),
-      ),
+      [
+        ...named.map(([code]) => ownUnitLock(organizationId, code)),
+        ...(dto.ingredients ?? []).flatMap((added) =>
+          nameLock('ingredient', organizationId, added.name),
+        ),
+        ...rules.flatMap((rule) => {
+          const unit = rule.ingredientId ? priced.get(rule.ingredientId) : undefined
+          return rule.ingredientId && unit
+            ? [
+                this.units.ruleLock(
+                  organizationId,
+                  { ingredientId: rule.ingredientId, recipeId: null },
+                  rule.fromUnit,
+                  unit,
+                ),
+              ]
+            : []
+        }),
+      ],
       async (tx) => {
+        for (const [code, label] of named) {
+          const taken = await tx.measurementUnit.findFirst({
+            where: { organizationId, code },
+            select: { id: true },
+          })
+          if (taken) continue
+          await tx.measurementUnit.create({ data: { organizationId, code, label } })
+          units += 1
+        }
         const ids = new Map<string, string>()
         for (const added of dto.ingredients ?? []) {
           const name = added.name.trim()
@@ -1366,7 +2111,12 @@ export class DocumentsService {
           const ingredient =
             taken ??
             (await tx.ingredient.create({
-              data: { organizationId, name, unit: normalizeUnit(added.unit) },
+              data: {
+                organizationId,
+                name,
+                unit: normalizeUnit(added.unit),
+                categoryId: added.categoryId || null,
+              },
               select: { id: true },
             }))
           if (!taken)
@@ -1376,53 +2126,61 @@ export class DocumentsService {
             })
           ids.set(key(name), ingredient.id)
         }
+        for (const rule of rules) {
+          const ingredientId =
+            rule.ingredientId ?? (rule.name ? ids.get(key(rule.name)) : undefined)
+          if (!ingredientId)
+            throw new BadRequestException({
+              code: 'INGREDIENT_REQUIRED',
+              message: `Say which ingredient the conversion from ${rule.fromUnit} is for`,
+            })
+          const ingredient = await tx.ingredient.findUnique({
+            where: { id: ingredientId },
+            select: { unit: true },
+          })
+          if (!ingredient)
+            throw new NotFoundException({
+              code: 'INGREDIENT_NOT_FOUND',
+              message: 'Ingredient not found',
+            })
+          await this.units.record(
+            tx,
+            organizationId,
+            { ingredientId, recipeId: null },
+            rule.fromUnit,
+            ingredient.unit,
+            rule.factor,
+          )
+        }
         return ids
       },
     )
-    let recorded = 0
-    for (const rule of dto.conversions ?? []) {
-      const ingredientId = rule.ingredientId ?? (rule.name ? made.get(key(rule.name)) : undefined)
-      if (!ingredientId)
-        throw new BadRequestException({
-          code: 'INGREDIENT_REQUIRED',
-          message: `Say which ingredient the conversion from ${rule.fromUnit} is for`,
-        })
-      const ingredient = await this.prisma.client.ingredient.findUnique({
-        where: { id: ingredientId },
-        select: { unit: true },
-      })
-      if (!ingredient)
-        throw new NotFoundException({
-          code: 'INGREDIENT_NOT_FOUND',
-          message: 'Ingredient not found',
-        })
-      await this.units.create({
-        ingredientId,
-        fromUnit: rule.fromUnit,
-        toUnit: ingredient.unit,
-        factor: rule.factor,
-      })
-      recorded += 1
-    }
-    return { added: made.size, recorded }
+    const recorded = rules.length
+    if (recorded > 0) await this.costing.recalcOrganization(organizationId)
+    return { added: made.size, recorded, units }
   }
 
   async confirmMany(
     ids: string[],
     options: ConfirmOptions = {},
-    edited?: { id: string; payload: unknown },
+    edited?: { id: string; payload: unknown; acceptedMatches?: AcceptedMatch[] },
+    accepted: { id: string; acceptedMatches: AcceptedMatch[] }[] = [],
   ) {
+    const acceptedOn = new Map(accepted.map((a) => [a.id, a.acceptedMatches]))
     const docs = await this.prisma.client.document.findMany({
       where: { id: { in: ids } },
       include: { extractions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 } },
     })
+    const anchor = docs.find((d) => d.id === (edited?.id ?? ids[0]))
+    const outside = new Set(docs.filter((d) => d.fileKey !== anchor?.fileKey).map((d) => d.id))
     const recipeOf = new Map<string, RecipePayload>()
     for (const d of docs) {
+      if (outside.has(d.id)) continue
       const stated = d.id === edited?.id ? edited.payload : d.extractions[0]?.payload
       const read = storedPayload(stated)
       if (read?.kind === 'recipe') recipeOf.set(d.id, read)
     }
-    const nameKey = (text: string | undefined) => key(text ?? '')
+    const nameKey = (text: string | undefined) => sameWord(text ?? '')
     const byName = new Map<string, RecipePayload>()
     for (const r of recipeOf.values()) if (nameKey(r.name)) byName.set(nameKey(r.name), r)
     const depth = new Map<string, number>()
@@ -1446,13 +2204,31 @@ export class DocumentsService {
       .sort((a, b) => a.level - b.level || a.at - b.at)
 
     const recipesInFile = new Set(byName.keys())
+    const unreviewed = anchor
+      ? await this.recipesWaitingBeside(anchor.fileKey, ids)
+      : new Set<string>()
     const results: { id: string; status?: string; code?: string; error?: string }[] = new Array(
       ids.length,
     )
     for (const { id, at } of order) {
+      if (outside.has(id)) {
+        results[at] = {
+          id,
+          code: 'DOCUMENT_NOT_IN_FILE',
+          error:
+            'This document is not a part of the file being confirmed, so it is not confirmed with it; open it from its own row to confirm it',
+        }
+        continue
+      }
       try {
         const override = id === edited?.id ? (edited.payload as ExtractionPayload) : undefined
-        const done = await this.confirm(id, override, { ...options, recipesInFile })
+        const done = await this.confirm(id, override, {
+          ...options,
+          recipesInFile,
+          unreviewed,
+          acceptedMatches:
+            (id === edited?.id ? edited.acceptedMatches : undefined) ?? acceptedOn.get(id),
+        })
         results[at] = { id, status: done.status }
       } catch (e) {
         results[at] =
@@ -1484,29 +2260,6 @@ export class DocumentsService {
     }
   }
 
-  private async assertPaperNew(
-    db: Serial,
-    organizationId: string,
-    paper: { number?: string; vendorId: string | null; vendorName: string | null },
-  ) {
-    if (!paper.number) return
-    const from = [
-      ...(paper.vendorId ? [{ vendorId: paper.vendorId }] : []),
-      ...(paper.vendorName ? [{ vendorName: sameName(paper.vendorName) }] : []),
-    ]
-    if (from.length === 0) return
-    const seen = await db.invoice.findFirst({
-      where: { organizationId, number: paper.number, OR: from },
-      select: { id: true },
-    })
-    if (seen) {
-      throw new ConflictException({
-        code: 'INVOICE_ALREADY_RECORDED',
-        message: `Invoice ${paper.number} from ${paper.vendorName ?? 'this vendor'} is already recorded`,
-      })
-    }
-  }
-
   private async applyInvoice(
     doc: ApplyTarget,
     payload: InvoicePayload,
@@ -1534,7 +2287,7 @@ export class DocumentsService {
       vendorId: vendor?.id ?? null,
       vendorName: stated || null,
     }
-    await this.assertPaperNew(this.prisma.client, organizationId, paper)
+    await assertPaperNew(this.prisma.client, organizationId, paper)
 
     const conversions = await conversionRules(this.prisma.client, organizationId)
 
@@ -1543,9 +2296,11 @@ export class DocumentsService {
       ingredient: { id: string; unit: string; vendorId: string | null } | null
       received: number | null
       credit: boolean
+      charge?: boolean
       adds?: string
     }[] = []
-    const adding = new Map<string, { name: string; unit: string }>()
+    const listed = invoiceWanted(options.createNames)
+    const adding = new Map<string, Wanted>()
 
     const book = await IngredientBook.read(
       this.prisma.client,
@@ -1554,14 +2309,25 @@ export class DocumentsService {
       vendor?.id ?? null,
     )
     const unknown: InvoicePayload['items'] = []
-    for (const line of payload.items) {
-      const credit = line.quantity < 0 || lineMoney(line) < 0
-      const ingredient = book.find(line.rawName, line.sku)
+    const picks = picksOf(options.acceptedMatches)
+    for (const [index, line] of payload.items.entries()) {
+      const refused = priceRefusal(line, index)
+      if (refused) throw new BadRequestException(refused)
+      if (isCharge(line)) {
+        prepared.push({ line, ingredient: null, received: null, credit: false, charge: true })
+        continue
+      }
+      const credit = isCredit(line)
+      const ingredient = chosen(book.find(line.rawName, line.sku), picks.get(index))
       if (!ingredient) {
-        if (!credit && options.createMissing && addable(line)) {
-          const adds = key(line.rawName)
-          if (!adding.has(adds))
-            adding.set(adds, { name: line.rawName.trim(), unit: stockUnitFor(line.unit) })
+        const adds = sameWord(line.rawName)
+        const wanted = credit || !addable(line) ? undefined : listed.get(adds)
+        if (wanted) {
+          if (!wanted.unit)
+            throw new BadRequestException(unitNotChosen(line.rawName, wanted.name, index))
+          if (!line.unit && weighed(wanted.unit))
+            throw new BadRequestException(unitRequired(line, index, wanted))
+          if (!adding.has(adds)) adding.set(adds, wanted)
           prepared.push({ line, ingredient: null, received: null, credit, adds })
           continue
         }
@@ -1573,6 +2339,8 @@ export class DocumentsService {
         prepared.push({ line, ingredient, received: null, credit })
         continue
       }
+      if (!line.unit && weighed(ingredient.unit))
+        throw new BadRequestException(unitRequired(line, index, ingredient))
       const received = line.unit
         ? bridgedConversion(line.quantity, line.unit, ingredient.unit, conversions(ingredient.id))
         : line.quantity
@@ -1586,13 +2354,38 @@ export class DocumentsService {
     const moved = await serialized(
       this.prisma.client,
       [
-        ...(paper.number ? [lockKey('invoice-number', organizationId, paper.number)] : []),
+        ...(paper.number ? [invoiceNumberLock(organizationId, paper.number)] : []),
         ...[...adding.values()].flatMap((stock) =>
           nameLock('ingredient', organizationId, stock.name),
         ),
+        unitRulesLock(organizationId),
       ],
       async (tx) => {
-        if (paper.number) await this.assertPaperNew(tx, organizationId, paper)
+        if (paper.number) await assertPaperNew(tx, organizationId, paper)
+        const known = prepared.filter((p) => p.ingredient && !p.credit && p.line.unit)
+        if (known.length > 0) {
+          const [now, rules] = await Promise.all([
+            tx.ingredient.findMany({
+              where: { id: { in: [...new Set(known.map((p) => p.ingredient!.id))] } },
+              select: { id: true, unit: true },
+            }),
+            conversionRules(tx, organizationId),
+          ])
+          const unitOf = new Map(now.map((i) => [i.id, i.unit]))
+          for (const p of known) {
+            const ingredient = {
+              ...p.ingredient!,
+              unit: unitOf.get(p.ingredient!.id) ?? p.ingredient!.unit,
+            }
+            p.ingredient = ingredient
+            p.received = bridgedConversion(
+              p.line.quantity,
+              p.line.unit,
+              ingredient.unit,
+              rules(ingredient.id),
+            )
+          }
+        }
         for (const [adds, stock] of adding) {
           const taken = await tx.ingredient.findFirst({
             where: { organizationId, name: sameName(stock.name) },
@@ -1605,7 +2398,12 @@ export class DocumentsService {
             })
           }
           const ingredient = await tx.ingredient.create({
-            data: { organizationId, name: stock.name, unit: stock.unit },
+            data: {
+              organizationId,
+              name: stock.name,
+              unit: stock.unit,
+              categoryId: stock.categoryId,
+            },
             select: { id: true, unit: true, vendorId: true },
           })
           await tx.ingredientAlias.updateMany({
@@ -1615,7 +2413,9 @@ export class DocumentsService {
           for (const p of prepared)
             if (p.adds === adds) {
               p.ingredient = ingredient
-              p.received = bridgedConversion(p.line.quantity, p.line.unit, ingredient.unit, [])
+              p.received = p.line.unit
+                ? bridgedConversion(p.line.quantity, p.line.unit, ingredient.unit, [])
+                : p.line.quantity
             }
         }
         await tx.invoice.create({
@@ -1629,6 +2429,8 @@ export class DocumentsService {
             status: 'confirmed',
             subtotal: invoiceTotal(payload.items),
             total: invoiceTotal(payload.items),
+            printedSubtotal: payload.subtotal ?? null,
+            printedTotal: payload.total ?? null,
             documentKey: fileKey,
             items: {
               createMany: {
@@ -1637,7 +2439,7 @@ export class DocumentsService {
                   description: line.rawName,
                   quantity: line.quantity,
                   unit: line.unit,
-                  unitPrice: line.unitPrice,
+                  unitPrice: unitPriceOf(line),
                   lineTotal: lineMoney(line),
                 })),
               },
@@ -1655,8 +2457,10 @@ export class DocumentsService {
         let unmapped = 0
         let unconverted = 0
         let credits = 0
-        for (const { line, ingredient, received, credit } of prepared) {
+        let charges = 0
+        for (const { line, ingredient, received, credit, charge } of prepared) {
           if (credit) credits += 1
+          else if (charge) charges += 1
           else if (!ingredient) unmapped += 1
           else if (received === null) unconverted += 1
           else {
@@ -1670,13 +2474,20 @@ export class DocumentsService {
           }
         }
         await delivery.write(tx)
-        await seal(tx, { unmapped, unconverted, credits })
+        await receiveAgainstOrders(
+          tx,
+          { organizationId, locationId, vendorId: vendor?.id ?? null },
+          delivery.arrivals,
+          conversions,
+        )
+        await seal(tx, { unmapped, unconverted, credits, charges })
 
         return {
           applied: delivery.count,
           unmapped,
           unconverted,
           credits,
+          charges,
           baseMoved: delivery.baseMoved,
           added: adding.size,
         }
@@ -1691,6 +2502,7 @@ export class DocumentsService {
       unmapped: moved.unmapped,
       unconverted: moved.unconverted,
       credits: moved.credits,
+      charges: moved.charges,
       added: moved.added,
       vendorUnmatched: stated && !vendor ? 1 : 0,
     }
@@ -1735,7 +2547,10 @@ export class DocumentsService {
       })
     }
     await new Parking(this.prisma.client, organizationId).dishes(unparked, locationId)
-    if (items.length === 0) return { applied: 0, unmapped, credits }
+    if (items.length === 0) {
+      await this.prisma.client.$transaction((tx) => seal(tx, { unmapped, credits }))
+      return { applied: 0, unmapped, credits }
+    }
 
     const links = await this.prisma.client.menuItemRecipe.findMany({
       where: {
@@ -1745,11 +2560,23 @@ export class DocumentsService {
       select: {
         menuItemId: true,
         portions: true,
+        recipeId: true,
         recipe: { select: { totalCost: true, portions: true } },
       },
     })
+    const costHere = await recipeCostsAt(this.prisma.client, organizationId, locationId ?? null)
     for (const item of items) {
-      item.unitCost = dishCost(links.filter((l) => l.menuItemId === item.menuItemId))
+      item.unitCost = dishCost(
+        links
+          .filter((l) => l.menuItemId === item.menuItemId)
+          .map((l) => ({
+            portions: l.portions,
+            recipe: {
+              totalCost: costHere(l.recipeId, l.recipe.totalCost),
+              portions: l.recipe.portions,
+            },
+          })),
+      )
     }
 
     await serialized(
@@ -1830,42 +2657,45 @@ export class DocumentsService {
           field: 'items',
         })
       }
-      const yieldAmount = recipe.yieldQty && recipe.yieldQty > 0 ? recipe.yieldQty : null
-      const yieldUnit = yieldAmount === null ? null : recipe.yieldUnit?.trim() || null
-      if (yieldAmount !== null && !yieldUnit) {
-        throw new BadRequestException({
-          code: 'YIELD_INCOMPLETE',
-          message: whose('A yield needs both an amount and a unit, or neither'),
-          part,
-          field: 'yield',
-        })
-      }
+      const stated = recipe.yieldQty && recipe.yieldQty > 0 ? recipe.yieldQty : null
+      const statedUnit = stated === null ? null : recipe.yieldUnit?.trim() || null
+      const yieldDropped = stated !== null && !statedUnit
       return {
         name,
-        key: key(name),
+        key: sameWord(name),
         sub,
         part,
         portions: Math.max(1, Math.round(recipe.portions ?? 1)),
-        yieldAmount,
-        yieldUnit,
-        items: recipe.items ?? [],
+        yieldAmount: yieldDropped ? null : stated,
+        yieldUnit: statedUnit,
+        yieldDropped: yieldDropped ? whose(`a yield of ${stated} with no unit is left out`) : null,
+        renamedFrom: null as string | null,
+        takenAt: undefined as string | undefined,
+        items: (recipe.items ?? []).map((line) =>
+          line.amountMissing ? { ...line, quantity: 0 } : line,
+        ),
       }
     }
     const drafts = [read(payload, null), ...(payload.subRecipes ?? []).map((s, i) => read(s, i))]
     const seen = new Set<string>()
     for (const draft of drafts) {
-      if (seen.has(draft.key))
-        throw new BadRequestException({
-          code: 'SUB_RECIPE_REPEATED',
-          message: `${draft.name} is listed twice in this recipe; keep one`,
-          part: draft.part,
-          field: 'name',
-        })
+      if (seen.has(draft.key)) {
+        const was = draft.name
+        draft.name = ownedName(was, drafts[0].name, (name) => seen.has(sameWord(name)))
+        draft.key = sameWord(draft.name)
+        draft.renamedFrom = was
+        if (sameWord(was) === drafts[0].key)
+          drafts[0].items = drafts[0].items.map((line) =>
+            sameWord(line.rawName) === sameWord(was) ? { ...line, rawName: draft.name } : line,
+          )
+      }
       seen.add(draft.key)
     }
 
     const uses = (draft: (typeof drafts)[number]) =>
-      draft.items.map((line) => key(line.rawName)).filter((k) => k !== draft.key && seen.has(k))
+      draft.items
+        .map((line) => sameWord(line.rawName))
+        .filter((k) => k !== draft.key && seen.has(k))
     const byKey = new Map(drafts.map((d) => [d.key, d]))
     const ordered: typeof drafts = []
     const state = new Map<string, 'open' | 'done'>()
@@ -1891,10 +2721,37 @@ export class DocumentsService {
     organizationId: string,
     locationId: string | null,
     payload: RecipePayload,
-    { createMissing = false, recipesInFile }: ConfirmOptions,
+    { createNames, recipesInFile, unreviewed }: ConfirmOptions,
   ) {
     const drafts = this.recipeDrafts(payload)
     const own = drafts[drafts.length - 1]
+    const recipeTaken = (name: string) =>
+      this.prisma.client.recipe.findFirst({
+        where: { organizationId, name: anyOf(spellings(name)), ...sameKitchen(locationId) },
+        select: { location: { select: { name: true } } },
+      })
+    for (const draft of drafts) {
+      if (!draft.sub) continue
+      const clash = await recipeTaken(draft.name)
+      if (!clash) continue
+      const was = draft.name
+      const taken = new Set<string>()
+      for (const d of drafts) if (d !== draft) taken.add(d.key)
+      let name = was
+      for (;;) {
+        name = ownedName(was, own.name, (n) => taken.has(sameWord(n)))
+        if (!(await recipeTaken(name))) break
+        taken.add(sameWord(name))
+      }
+      draft.name = name
+      draft.key = sameWord(name)
+      draft.renamedFrom = was
+      draft.takenAt = clash.location ? `at ${clash.location.name}` : 'of the whole organization'
+      for (const d of drafts)
+        d.items = d.items.map((line) =>
+          sameWord(line.rawName) === sameWord(was) ? { ...line, rawName: name } : line,
+        )
+    }
     const siblings = new Map(drafts.map((d) => [d.key, d]))
 
     type Stock = { id: string; name: string; unit: string }
@@ -1906,17 +2763,24 @@ export class DocumentsService {
       | { kind: 'sibling'; line: RecipeLine; key: string; recipe: Measured }
       | { kind: 'new'; line: RecipeLine; key: string; prep: string | null }
     )
-    const unmapped: { at: At; rawName: string; line: RecipeLine }[] = []
+    const leftOut: { at: At; rawName: string; phrase: string }[] = []
+    const nameless: { at: At }[] = []
     const notYetConfirmed: { at: At; rawName: string }[] = []
-    const missing = new Map<string, { name: string; unit: string }>()
+    const unopened: { at: At; rawName: string }[] = []
+    const listed = recipeWanted(createNames)
+    const missing = new Map<string, Wanted & { at: At }>()
+    const unknown: { at: At; rawName: string; name: string; unit: null; units: string[] }[] = []
 
     const conversions = await conversionRules(this.prisma.client, organizationId)
+    const orgUnits = await ownUnits(this.prisma.client, organizationId)
     const everyLine = drafts.flatMap((d) => d.items)
+    const stockUnits = newStockUnits(everyLine, orgUnits)
     const noted = (prep: string | null, note: string | null) =>
       [prep, note].filter(Boolean).join(', ') || null
-    const newUnit = newStockUnits(everyLine)
-    const leftOut: { at: At; rawName: string; phrase: string }[] = []
-    const book = await IngredientBook.read(this.prisma.client, organizationId, everyLine)
+    const book = await IngredientBook.read(this.prisma.client, organizationId, [
+      ...everyLine,
+      ...everyLine.map((line) => ({ ...line, rawName: withoutAmount(line.rawName) })),
+    ])
     const nestedOf = await this.nestedRecipes(
       organizationId,
       locationId,
@@ -1927,22 +2791,30 @@ export class DocumentsService {
       const lines: Line[] = []
       draft.items.forEach((written, index) => {
         const at = { part: draft.part, line: index }
-        const measured = readMeasure(written)
+        const named = readMeasure(written, orgUnits)
+        const whole = book.prepared(named.line.rawName)
+        const found = whole.ingredient ? whole : book.prepared(withoutAmount(named.line.rawName))
+        const ingredient = found.ingredient
+        const measured =
+          ingredient &&
+          orgUnits.has(named.line.unit) &&
+          isConvertible(named.line.unit, ingredient.unit, conversions(ingredient.id))
+            ? named
+            : readMeasure(written)
         const line = measured.line
         const unmeasured = measured.unmeasured ? measured.note : null
-        const spelled = key(line.rawName)
+        const spelled = sameWord(line.rawName)
         const sibling = spelled !== draft.key ? siblings.get(spelled) : undefined
         if (sibling) {
           lines.push({ at, unmeasured, kind: 'sibling', line, key: sibling.key, recipe: sibling })
           return
         }
-        const found = book.prepared(line.rawName)
-        const ingredient = found.ingredient
         const prep = noted(found.prep, measured.note)
         const nested = spelled !== draft.key ? nestedOf(line.rawName) : null
         if (ingredient) {
           const counted =
-            !line.unit.trim() && (unmeasured || dimensionOf(ingredient.unit) === 'count')
+            !line.unit.trim() &&
+            (unmeasured || !(line.quantity > 0) || dimensionOf(ingredient.unit) === 'count')
           const stated = counted ? { ...line, unit: ingredient.unit } : line
           if (!nested || isConvertible(stated.unit, ingredient.unit, conversions(ingredient.id))) {
             lines.push({ at, unmeasured, kind: 'ingredient', line: stated, ingredient, prep })
@@ -1964,80 +2836,127 @@ export class DocumentsService {
           })
           return
         }
+        if (spelled !== draft.key && spelled !== own.key && unreviewed?.has(spelled)) {
+          unopened.push({ at, rawName: line.rawName.trim() })
+          return
+        }
         if (spelled !== draft.key && spelled !== own.key && recipesInFile?.has(spelled)) {
           notYetConfirmed.push({ at, rawName: line.rawName.trim() })
           return
         }
-        if (createMissing) {
-          const product = splitPrep(line.rawName)
-          const stockKey = product.name.toLowerCase()
-          const unit = newUnit.get(stockKey) ?? (unmeasured ? null : stockUnitFor(line.unit))
-          if (unit === null) {
-            leftOut.push({ at, rawName: line.rawName.trim(), phrase: unmeasured! })
-            return
-          }
-          if (!missing.has(stockKey)) missing.set(stockKey, { name: product.name, unit })
-          lines.push({
+        const product = productOf(line.rawName)
+        const stockKey = sameWord(product)
+        if (line.rawName.trim()) {
+          const written = normalizeUnit(
+            measured.unmeasured && measured.note && isAmountPhrase(measured.note)
+              ? measured.note
+              : line.unit,
+          )
+          unknown.push({
             at,
-            unmeasured,
-            kind: 'new',
-            line,
-            key: stockKey,
-            prep: noted(product.prep, measured.note),
+            rawName: line.rawName.trim(),
+            name: product,
+            unit: null,
+            units: written ? [written] : [],
           })
+        }
+        const ticked = listed.get(stockKey)
+        if (!ticked && measured.unmeasured && measured.note && mayBeLeftOut(measured.note)) {
+          leftOut.push({ at, rawName: line.rawName.trim(), phrase: measured.note })
           return
         }
-        unmapped.push({ at, rawName: line.rawName, line })
+        if (!stockKey) {
+          nameless.push({ at })
+          return
+        }
+        const wanted = {
+          name: ticked?.name || product.trim(),
+          categoryId: ticked?.categoryId ?? null,
+          unit: ticked?.unit || stockUnits.get(stockKey) || 'ea',
+        }
+        if (!missing.has(stockKey)) missing.set(stockKey, { ...wanted, at })
+        lines.push({
+          at,
+          unmeasured,
+          kind: 'new',
+          line,
+          key: stockKey,
+          prep: noted(splitPrep(line.rawName).prep, measured.note),
+        })
       })
       return { draft, lines }
     })
     const allLines = plans.flatMap((p) => p.lines)
 
-    const phrases = [
-      ...allLines,
-      ...unmapped.map((u) => ({ ...u, kind: 'unmapped' as const })),
-    ].flatMap((p) => {
-      if (p.kind === 'recipe' || p.kind === 'sibling') return []
-      const written = p.line.unit.trim()
-      if (!written || dimensionOf(written) !== null) return []
-      const unit = normalizeUnit(written)
-      const rules = conversions(p.kind === 'ingredient' ? p.ingredient.id : undefined)
-      const named = rules.some(
-        (r) => normalizeUnit(r.fromUnit) === unit || normalizeUnit(r.toUnit) === unit,
-      )
-      return named ? [] : [{ at: p.at, written, rawName: p.line.rawName.trim() }]
-    })
+    const phrases = allLines.flatMap(
+      (p): { at: At; written: string; rawName: string; own: boolean }[] => {
+        if (p.kind === 'recipe' || p.kind === 'sibling') return []
+        const written = p.line.unit.trim()
+        const unit = normalizeUnit(written)
+        const own = p.kind === 'new' && orgUnits.has(unit)
+        if (own) return [{ at: p.at, written, rawName: p.line.rawName.trim(), own }]
+        if (!written || dimensionOf(written, orgUnits) !== null) return []
+        const rules = conversions(p.kind === 'ingredient' ? p.ingredient.id : undefined)
+        const named = rules.some(
+          (r) => normalizeUnit(r.fromUnit) === unit || normalizeUnit(r.toUnit) === unit,
+        )
+        return named ? [] : [{ at: p.at, written, rawName: p.line.rawName.trim(), own }]
+      },
+    )
 
-    const unreached = (rules: RulesFor) => ({
-      unconverted: allLines.flatMap((p) => {
+    const phrased = new Set(phrases.map((p) => `${p.at.part}:${p.at.line}`))
+    const carryOf = (
+      ingredientId: string | null,
+      name: string,
+      written: string,
+      base: string,
+    ): UnitCarry => {
+      const unit = normalizeUnit(written)
+      return { ingredientId, name, unit, base, known: dimensionOf(unit, orgUnits) !== null }
+    }
+
+    const unreached = (rules: RulesFor) => {
+      type Unconverted = { at: At; line: RecipeLine; name: string; unit: string; isNew: boolean }
+      const unconverted: Unconverted[] = []
+      const uncarried: { at: At; carry: UnitCarry }[] = []
+      const uncosted: { at: At; carry: UnitCarry }[] = []
+      for (const p of allLines) {
         if (p.kind === 'ingredient') {
-          return isConvertible(p.line.unit, p.ingredient.unit, rules(p.ingredient.id))
-            ? []
-            : [
-                {
-                  at: p.at,
-                  line: p.line,
-                  name: p.ingredient.name,
-                  unit: p.ingredient.unit,
-                  isNew: false,
-                },
-              ]
-        }
-        if (p.kind === 'new') {
+          const { id, name, unit: base } = p.ingredient
+          const written = p.line.unit.trim()
+          if (p.unmeasured && isAmountPhrase(p.unmeasured))
+            uncosted.push({ at: p.at, carry: carryOf(id, name, p.unmeasured, base) })
+          else if (isConvertible(p.line.unit, base, rules(id))) continue
+          else if (written && !phrased.has(`${p.at.part}:${p.at.line}`))
+            uncarried.push({ at: p.at, carry: carryOf(id, name, written, base) })
+          else unconverted.push({ at: p.at, line: p.line, name, unit: base, isNew: false })
+        } else if (p.kind === 'new') {
           const stock = missing.get(p.key)!
           const unit = p.line.unit.trim() || stock.unit
-          return isConvertible(unit, stock.unit, rules())
-            ? []
-            : [{ at: p.at, line: p.line, name: stock.name, unit: stock.unit, isNew: true }]
+          if (p.unmeasured && isAmountPhrase(p.unmeasured))
+            uncosted.push({ at: p.at, carry: carryOf(null, stock.name, p.unmeasured, stock.unit) })
+          else if (!isConvertible(unit, stock.unit, rules()))
+            unconverted.push({
+              at: p.at,
+              line: p.line,
+              name: stock.name,
+              unit: stock.unit,
+              isNew: true,
+            })
         }
-        return []
-      }),
-      unmeasured: allLines.flatMap((p) => {
+      }
+      const unmeasured = allLines.flatMap((p) => {
         if (p.kind !== 'recipe' && p.kind !== 'sibling') return []
         const problem = componentMeasure(p.recipe, p.line.unit.trim() || 'portion', rules())
         return problem ? [{ at: p.at, message: problem }] : []
-      }),
-    })
+      })
+      const held = new Set(
+        [...unconverted, ...uncarried, ...unmeasured, ...phrases].map(
+          (u) => `${u.at.part}:${u.at.line}`,
+        ),
+      )
+      return { unconverted, uncarried, uncosted, unmeasured, held }
+    }
 
     return {
       drafts,
@@ -2046,9 +2965,11 @@ export class DocumentsService {
       missing,
       conversions,
       notYetConfirmed,
-      unmapped,
-      phrases,
+      unopened,
       leftOut,
+      nameless,
+      phrases,
+      unknown,
       unreached,
     }
   }
@@ -2061,13 +2982,8 @@ export class DocumentsService {
     seal: Seal,
   ) {
     const plan = await this.planRecipe(organizationId, locationId, payload, options)
-    const { drafts, plans, allLines, missing, conversions, notYetConfirmed, unmapped, phrases } =
-      plan
+    const { drafts, plans, allLines, missing, notYetConfirmed } = plan
     type Stock = { id: string; name: string; unit: string }
-    await new Parking(this.prisma.client, organizationId).ingredients(
-      [...new Set(unmapped.map((u) => u.rawName))].map((rawName) => ({ rawName })),
-      null,
-    )
 
     if (notYetConfirmed.length > 0) {
       const names = notYetConfirmed.map((n) => n.rawName)
@@ -2077,42 +2993,14 @@ export class DocumentsService {
         message: `${names.join(', ')} ${one ? 'is a recipe' : 'are recipes'} of this file that ${one ? 'was' : 'were'} not confirmed; confirm ${one ? 'it' : 'them'} first`,
       })
     }
-    if (unmapped.length > 0) {
+    if (plan.unopened.length > 0) {
+      const names = [...new Set(plan.unopened.map((u) => u.rawName))]
+      const one = names.length === 1
       throw new BadRequestException({
-        code: 'INGREDIENT_UNMAPPED',
-        message: `Map ${[...new Set(unmapped.map((u) => u.rawName))].join(', ')} to an ingredient before confirming this recipe`,
+        code: 'INGREDIENT_NOT_CREATED_UNREVIEWED',
+        message: `${names.join(', ')} ${one ? 'is a recipe' : 'are recipes'} of this file that nobody opened in this review, so ${one ? 'it is' : 'they are'} not added to the ingredients; open ${one ? 'it' : 'them'} and confirm ${one ? 'it' : 'them'} with this one, or confirm ${one ? 'it' : 'them'} first`,
       })
     }
-    if (phrases.length > 0) {
-      const named = phrases.map((p) => `"${p.written}" for ${p.rawName}`)
-      throw new BadRequestException({
-        code: 'UNIT_NOT_A_UNIT',
-        message: `${named.join(', ')} ${named.length === 1 ? 'is' : 'are'} not a unit of measure; choose a unit for ${named.length === 1 ? 'that line' : 'those lines'}, or remove ${named.length === 1 ? 'it' : 'them'}`,
-      })
-    }
-
-    const refuseUnreached = (rules: RulesFor) => {
-      const { unconverted, unmeasured } = plan.unreached(rules)
-      if (unconverted.length > 0) {
-        const named = unconverted
-          .map((p) =>
-            p.line.unit.trim()
-              ? `${p.name} in ${p.line.unit} rather than ${p.unit}`
-              : `${p.name} has no unit (it is counted in ${p.unit})`,
-          )
-          .join('; ')
-        throw new BadRequestException({
-          code: 'UNIT_NOT_CONVERTIBLE',
-          message: `${named}. Record a unit conversion first, or state the quantity in a unit of the same kind.`,
-        })
-      }
-      if (unmeasured.length > 0)
-        throw new BadRequestException({
-          code: 'COMPONENT_UNIT_INVALID',
-          message: unmeasured.map((u) => u.message).join('; '),
-        })
-    }
-    refuseUnreached(conversions)
 
     const locks = [
       ...drafts.flatMap((d) => nameLock('recipe', organizationId, d.name)),
@@ -2128,13 +3016,33 @@ export class DocumentsService {
       this.prisma.client,
       locks,
       async (tx) => {
-        refuseUnreached(await conversionRules(tx, organizationId))
+        const counted = allLines.flatMap((p) => (p.kind === 'ingredient' ? [p.ingredient] : []))
+        if (counted.length > 0) {
+          const now = await tx.ingredient.findMany({
+            where: { id: { in: [...new Set(counted.map((i) => i.id))] } },
+            select: { id: true, name: true, unit: true },
+          })
+          const moved = now.find((i) => counted.some((c) => c.id === i.id && c.unit !== i.unit))
+          if (moved)
+            throw new ConflictException({
+              code: 'INGREDIENT_UNIT_CHANGED',
+              message: `${moved.name} is now counted in ${moved.unit}, changed while this recipe was being confirmed; confirm it again`,
+            })
+        }
+        const { held } = plan.unreached(await conversionRules(tx, organizationId))
+        const keptAs = (p: { at: { part: number | null; line: number } }) =>
+          held.has(`${p.at.part}:${p.at.line}`)
+        const asWritten = (line: RecipeLine) =>
+          [line.quantity > 0 ? String(line.quantity) : '', line.unit.trim()]
+            .filter(Boolean)
+            .join(' ')
         for (const { name } of drafts) {
           const clash = await tx.recipe.findFirst({
-            where: { organizationId, name: sameName(name), ...sameKitchen(locationId) },
-            select: { location: { select: { name: true } } },
+            where: { organizationId, name: anyOf(spellings(name)), ...sameKitchen(locationId) },
+            orderBy: { name: 'asc' },
+            select: { name: true, location: { select: { name: true } } },
           })
-          if (clash) refuseTakenInKitchen('a recipe', name, clash.location)
+          if (clash) refuseTakenInKitchen('a recipe', clash.name, clash.location)
         }
 
         const added = new Map<string, Stock>()
@@ -2150,7 +3058,12 @@ export class DocumentsService {
             })
           }
           const ingredient = await tx.ingredient.create({
-            data: { organizationId, name: stock.name, unit: stock.unit },
+            data: {
+              organizationId,
+              name: stock.name,
+              unit: stock.unit,
+              categoryId: stock.categoryId,
+            },
             select: { id: true, name: true, unit: true },
           })
           await tx.ingredientAlias.updateMany({
@@ -2166,27 +3079,38 @@ export class DocumentsService {
         for (const { draft, lines } of plans) {
           const components = lines.flatMap((p) =>
             p.kind === 'recipe'
-              ? [{ componentId: p.recipeId, line: p.line }]
+              ? [{ componentId: p.recipeId, line: p.line, at: p.at }]
               : p.kind === 'sibling'
-                ? [{ componentId: made.get(p.key)!, line: p.line }]
+                ? [{ componentId: made.get(p.key)!, line: p.line, at: p.at }]
                 : [],
           )
           for (const { componentId } of components)
             await this.costing.assertEdgeAllowed(organizationId, NEW_RECIPE, componentId, tx)
-          const stocked = lines.flatMap((p) =>
-            p.kind === 'ingredient'
-              ? [{ ingredientId: p.ingredient.id, line: p.line, unit: p.line.unit, prep: p.prep }]
-              : p.kind === 'new'
-                ? [
-                    {
-                      ingredientId: added.get(p.key)!.id,
-                      line: p.line,
-                      unit: p.line.unit.trim() || added.get(p.key)!.unit,
-                      prep: p.prep,
-                    },
-                  ]
-                : [],
-          )
+          const stocked = lines.flatMap((p) => {
+            if (p.kind !== 'ingredient' && p.kind !== 'new') return []
+            const stock = p.kind === 'ingredient' ? p.ingredient : added.get(p.key)!
+            if (keptAs(p)) {
+              const written = asWritten(p.line)
+              return [
+                {
+                  ingredientId: stock.id,
+                  line: { ...p.line, quantity: 0 },
+                  unit: stock.unit,
+                  prep:
+                    [p.prep, written && `as written: ${written}`].filter(Boolean).join(', ') ||
+                    null,
+                },
+              ]
+            }
+            return [
+              {
+                ingredientId: stock.id,
+                line: p.line,
+                unit: p.line.unit.trim() || stock.unit,
+                prep: p.prep,
+              },
+            ]
+          })
           last = await tx.recipe.create({
             data: {
               organizationId,
@@ -2206,10 +3130,12 @@ export class DocumentsService {
                 })),
               },
               components: {
-                create: components.map(({ componentId, line }, order) => ({
+                create: components.map(({ componentId, line, at }, order) => ({
                   componentId,
-                  quantity: Math.abs(line.quantity),
-                  unit: line.unit.trim() || 'portion',
+                  quantity: keptAs({ at }) ? 0 : Math.abs(line.quantity),
+                  unit: keptAs({ at }) ? 'portion' : line.unit.trim() || 'portion',
+                  ...(keptAs({ at }) &&
+                    asWritten(line) && { prepNote: `as written: ${asWritten(line)}` }),
                   order,
                 })),
               },
@@ -2225,6 +3151,40 @@ export class DocumentsService {
     await this.costing.recalcOrganization(organizationId)
     const applied = plans[plans.length - 1].lines.length
     return { created: recipe.id, applied, added: missing.size, subRecipes: drafts.length - 1 }
+  }
+
+  private async menuDishes(
+    db: Pick<Serial, 'menuItem'>,
+    organizationId: string,
+    names: string[],
+    locationId: string | null,
+  ) {
+    const stated = names.filter((n) => n.trim())
+    const rows = stated.length
+      ? await db.menuItem.findMany({
+          where: { organizationId, name: anyOf(stated), ...sameKitchen(locationId) },
+          select: {
+            id: true,
+            name: true,
+            price: true,
+            locationId: true,
+            location: { select: { name: true } },
+          },
+          orderBy: { id: 'asc' },
+        })
+      : []
+    const found = new Map<string, (typeof rows)[number]>()
+    const several = new Map<string, string[]>()
+    for (const named of new Set(rows.map((m) => key(m.name)))) {
+      const same = rows.filter((m) => key(m.name) === named)
+      const chosen =
+        same.find((m) => m.locationId === locationId) ??
+        same.find((m) => m.locationId === null) ??
+        (same.length === 1 ? same[0] : undefined)
+      if (chosen) found.set(named, chosen)
+      else several.set(named, same.map((m) => m.location?.name ?? '').sort())
+    }
+    return { found, several }
   }
 
   private async applyMenu(doc: ApplyTarget, payload: MenuPayload, seal: Seal) {
@@ -2294,21 +3254,35 @@ export class DocumentsService {
         const onMenu = new Set(menu.items.map((i) => i.menuItemId))
         let order = menu.items.reduce((max, i) => Math.max(max, i.sortOrder + 1), 0)
 
-        const dishIds = new Map<string, string>()
-        for (const m of await tx.menuItem.findMany({
-          where: {
-            organizationId,
-            name: anyOf(dishes.map((d) => d.name)),
-            ...sameKitchen(locationId),
-          },
-          select: { id: true, name: true, locationId: true },
-        })) {
-          if (!dishIds.has(key(m.name)) || m.locationId === locationId)
-            dishIds.set(key(m.name), m.id)
+        const onBooks = await this.menuDishes(
+          tx,
+          organizationId,
+          dishes.map((d) => d.name),
+          locationId,
+        )
+        for (const [named, places] of onBooks.several) {
+          const dish = dishes.find((d) => key(d.name) === named)!
+          throw new ConflictException({
+            code: 'DISH_AT_SEVERAL_LOCATIONS',
+            message: severalDishes(dish.name, places),
+          })
         }
+        const dishIds = new Map([...onBooks.found].map(([named, m]) => [named, m.id]))
         const fresh = dishes.filter((d) => !dishIds.has(key(d.name)))
+        const salesNames = await salesNamesBound(
+          tx,
+          organizationId,
+          fresh.map((d) => d.name),
+          locationId,
+        )
+        for (const d of fresh) {
+          const bound = salesNames.get(key(d.name))
+          if (bound) refuseSalesNameTaken(bound)
+        }
         const stated = [
-          ...new Set(fresh.flatMap((d) => (d.section?.trim() ? [d.section.trim()] : []))),
+          ...new Map(
+            fresh.flatMap((d) => (d.section?.trim() ? [[key(d.section), d.section.trim()]] : [])),
+          ).values(),
         ]
         const sections = new Map(
           (stated.length
@@ -2406,16 +3380,7 @@ export class DocumentsService {
     if (!name)
       throw new BadRequestException({ code: 'NAME_REQUIRED', message: 'A name is required' })
     await assertReferencesOwned(this.prisma.client, { ingredientId })
-    const named = await this.prisma.client.ingredient.findFirst({
-      where: { name: sameName(name) },
-      select: { name: true },
-    })
-    if (named) {
-      throw new ConflictException({
-        code: 'NAME_IS_INGREDIENT',
-        message: `${named.name} is already the name of an ingredient, and a document naming it reads as that ingredient`,
-      })
-    }
+    await this.assertNotAnIngredient(name, undefined)
     const alias = await serialized(
       this.prisma.client,
       ingredientAliasLock(organizationId, name),
@@ -2441,11 +3406,46 @@ export class DocumentsService {
     await assertReferencesOwned(this.prisma.client, { ingredientId: target })
     const alias = await this.prisma.client.ingredientAlias.findUnique({ where: { id } })
     if (!alias) throw new NotFoundException({ code: 'ALIAS_NOT_FOUND', message: 'Alias not found' })
+    if (target) await this.assertNotAnIngredient(alias.rawName, target)
     await this.prisma.client.ingredientAlias.update({
       where: { id },
       data: { ingredientId: target },
     })
     return { id, ingredientId: target }
+  }
+
+  private async assertNotAnIngredient(name: string, besides: string | undefined) {
+    const named = await this.prisma.client.ingredient.findFirst({
+      where: {
+        name: anyOf(spellings(name)),
+        ...(besides === undefined ? {} : { NOT: { id: besides } }),
+      },
+      orderBy: { name: 'asc' },
+      select: { name: true },
+    })
+    if (named) {
+      throw new ConflictException({
+        code: 'NAME_IS_INGREDIENT',
+        message: `${named.name} is already the name of an ingredient, and a document naming it reads as that ingredient`,
+      })
+    }
+  }
+
+  private async assertNotADish(name: string, locationId: string | null, besides?: string) {
+    const dish = await this.prisma.client.menuItem.findFirst({
+      where: {
+        name: sameName(name),
+        locationId,
+        ...(besides === undefined ? {} : { NOT: { id: besides } }),
+      },
+      select: { name: true },
+    })
+    if (dish) {
+      throw new ConflictException({
+        code: 'NAME_IS_DISH',
+        message: `${dish.name} is already the name of a dish ${locationId ? 'here' : 'served everywhere'}, and a sales file naming it reads as that dish`,
+      })
+    }
   }
 
   async menuAliases() {
@@ -2475,16 +3475,7 @@ export class DocumentsService {
       throw new BadRequestException({ code: 'NAME_REQUIRED', message: 'A name is required' })
     assertChangesHere(locationId, 'A sales name')
     await assertReferencesOwned(this.prisma.client, { menuItemId })
-    const dish = await this.prisma.client.menuItem.findFirst({
-      where: { name: sameName(name), locationId },
-      select: { name: true },
-    })
-    if (dish) {
-      throw new ConflictException({
-        code: 'NAME_IS_DISH',
-        message: `${dish.name} is already the name of a dish ${locationId ? 'here' : 'served everywhere'}, and a sales file naming it reads as that dish`,
-      })
-    }
+    await this.assertNotADish(name, locationId)
     const alias = await serialized(
       this.prisma.client,
       [
@@ -2537,6 +3528,7 @@ export class DocumentsService {
     if (!alias || !worksAt(alias.locationId))
       throw new NotFoundException({ code: 'ALIAS_NOT_FOUND', message: 'Alias not found' })
     assertChangesHere(alias.locationId, 'A sales name')
+    if (target) await this.assertNotADish(alias.rawName, alias.locationId, target)
     await serialized(
       this.prisma.client,
       target ? [dishPlaceLock(requireTenant().organizationId, target)] : [],

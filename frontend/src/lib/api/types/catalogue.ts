@@ -117,6 +117,7 @@ export type UnitDescriptor = {
   label: string
   dimension: string
   perBase: number
+  id?: string
 }
 
 export type UnitConversion = {

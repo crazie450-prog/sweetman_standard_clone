@@ -7,8 +7,6 @@ import { nameLock, named, refuseTaken } from '../../rules/names'
 import { serialized, type Serial } from '../../common/utils/serialize'
 import { CreateCategoryDto, RenameCategoryDto } from './dto/categories.dto'
 
-export const KINDS = ['ingredient', 'recipe', 'menu'] as const
-
 @Injectable()
 export class CategoriesService {
   constructor(private readonly prisma: PrismaService) {}

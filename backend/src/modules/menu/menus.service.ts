@@ -15,6 +15,7 @@ import {
 import { assertReferencesOwned } from '../../tenancy/references'
 import { money, num, percent } from '../../common/utils/decimal'
 import { MENU_INCLUDE, toContract } from './menu.service'
+import { costsHereWith } from '../../costing/costing.service'
 import { assertServedBy, servedBy, type ServingMenu } from '../../rules/menus'
 import { assertLocationsActive, throughLocationOrder } from '../../rules/locations'
 import { nameLock, menuShapeLock, named, refuseTaken } from '../../rules/names'
@@ -71,7 +72,7 @@ export class MenusService {
       : assignedLocationIds?.length
         ? { in: assignedLocationIds }
         : null
-    const [rows, target] = await Promise.all([
+    const [rows, target, costHere] = await Promise.all([
       this.prisma.client.menu.findMany({
         where: scope
           ? {
@@ -82,9 +83,10 @@ export class MenusService {
         include: MENU_LIST_INCLUDE,
       }),
       this.target(),
+      costsHereWith(this.prisma.client),
     ])
     return rows.map((menu) => {
-      const items = menu.items.map((i) => toContract(i.menuItem))
+      const items = menu.items.map((i) => toContract(i.menuItem, costHere))
       return {
         id: menu.id,
         name: menu.name,
@@ -141,12 +143,13 @@ export class MenusService {
 
   private async readOne(id: string) {
     await this.reach(id)
-    const [menu, target] = await Promise.all([
+    const [menu, target, costHere] = await Promise.all([
       this.prisma.client.menu.findUnique({ where: { id }, include: MENU_LIST_INCLUDE }),
       this.target(),
+      costsHereWith(this.prisma.client),
     ])
     if (!menu) throw new NotFoundException({ code: 'MENU_NOT_FOUND', message: 'Menu not found' })
-    const items = menu.items.map((i) => toContract(i.menuItem))
+    const items = menu.items.map((i) => toContract(i.menuItem, costHere))
     return {
       id: menu.id,
       name: menu.name,
@@ -238,7 +241,8 @@ export class MenusService {
         include: MENU_INCLUDE,
       }),
     )
-    return rows.map(toContract)
+    const costHere = await costsHereWith(this.prisma.client)
+    return rows.map((row) => toContract(row, costHere))
   }
 
   private async assertNameFree(name: string, except: string | undefined, db: Pick<Serial, 'menu'>) {

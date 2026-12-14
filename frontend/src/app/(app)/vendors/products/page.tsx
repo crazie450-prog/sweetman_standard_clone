@@ -7,6 +7,7 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
+  QueryError,
   Modal,
   PageHeader,
   SelectField,
@@ -17,7 +18,10 @@ import {
   THead,
   TR,
   TextField,
+  UnitField,
   useToast,
+  ModalCancel,
+  useUnsaved,
 } from '@/components/ui'
 import {
   vendorProductsService,
@@ -31,12 +35,26 @@ import { ingredientChoices, keepingCurrent, vendorChoices } from '@/lib/utils/op
 import { useInvalidate } from '@/lib/api/useInvalidate'
 import { queries } from '@/lib/api/queries'
 
-const EMPTY = { name: '', vendorId: '', sku: '', ingredientId: '' }
+const EMPTY = {
+  name: '',
+  vendorId: '',
+  sku: '',
+  ingredientId: '',
+  packSize: '',
+  packUnit: '',
+  packName: 'case',
+}
 
 export default function VendorProductsPage() {
   const [vendorFilter, setVendorFilter] = useState('')
 
-  const { data: products = [], isLoading } = useQuery(queries.vendorProducts())
+  const {
+    data: products = [],
+    isLoading,
+    isLoadingError,
+    error,
+    refetch,
+  } = useQuery(queries.vendorProducts())
   const { data: vendors = [] } = useQuery(queries.vendors())
   const { data: ingredients = [] } = useQuery(queries.ingredients())
 
@@ -46,6 +64,7 @@ export default function VendorProductsPage() {
 
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState(EMPTY)
+  const unsaved = useUnsaved(open, form)
   const [editing, setEditing] = useState<VendorProduct | null>(null)
   const [pendingRemove, setPendingRemove] = useState<VendorProduct | null>(null)
 
@@ -110,17 +129,27 @@ export default function VendorProductsPage() {
       vendorId: row.vendorId,
       sku: row.sku,
       ingredientId: row.ingredientId ?? '',
+      packSize: row.packSize === null ? '' : String(row.packSize),
+      packUnit: row.packUnit ?? '',
+      packName: row.packName ?? 'case',
     })
     setOpen(true)
   }
 
+  const receivedAs = ingredients.find((i) => i.id === form.ingredientId)
+  const packUnit = form.packUnit || receivedAs?.unit || ''
+
   const save = useMutation({
     mutationFn: () => {
+      const packed = form.packSize.trim() !== ''
       const payload = {
         name: form.name.trim(),
         vendorId: form.vendorId,
         sku: form.sku.trim(),
         ingredientId: form.ingredientId || null,
+        packSize: packed ? Number(form.packSize.replace(',', '.')) : null,
+        packUnit: packed ? packUnit : null,
+        packName: packed ? form.packName.trim() : null,
       }
       return editing
         ? vendorProductsService.update(editing.id, payload)
@@ -139,6 +168,10 @@ export default function VendorProductsPage() {
   function submit() {
     if (!form.name.trim() || !form.vendorId) {
       toast('danger', 'A product needs a name and a vendor')
+      return
+    }
+    if (form.packSize.trim() && !(Number(form.packSize.replace(',', '.')) > 0)) {
+      toast('danger', 'The pack size is a number above zero, or empty when it is sold loose')
       return
     }
     save.mutate()
@@ -170,7 +203,15 @@ export default function VendorProductsPage() {
 
       {isLoading && <p className="text-sm text-text-muted">Loading…</p>}
 
-      {!isLoading && products.length === 0 && (
+      {isLoadingError && (
+        <QueryError
+          title="The vendor products could not be loaded."
+          error={error}
+          onRetry={refetch}
+        />
+      )}
+
+      {!isLoading && !isLoadingError && products.length === 0 && (
         <EmptyState
           title="No vendor products recorded"
           hint="A name on an invoice that reaches no ingredient adds itself here, under the vendor that sent it. Add one ahead of time when you already know the wording."
@@ -212,6 +253,7 @@ export default function VendorProductsPage() {
                   <TH>Product</TH>
                   <TH>Code</TH>
                   <TH>Received as</TH>
+                  <TH className="text-right">Pack size</TH>
                   <TH className="text-right">Last price</TH>
                   {can('manager') && <TH>Actions</TH>}
                 </TR>
@@ -248,6 +290,9 @@ export default function VendorProductsPage() {
                       ) : (
                         (p.ingredientName ?? '—')
                       )}
+                    </TD>
+                    <TD className="whitespace-nowrap text-right">
+                      {p.packSize === null ? '—' : `${p.packName} of ${p.packSize} ${p.packUnit}`}
                     </TD>
                     <TD className="whitespace-nowrap text-right">
                       {p.lastPrice === null ? (
@@ -295,6 +340,7 @@ export default function VendorProductsPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
+        dirty={unsaved}
         title={editing ? 'Edit Product' : 'Add Product'}
       >
         <div className="grid gap-4">
@@ -326,10 +372,34 @@ export default function VendorProductsPage() {
             options={editing ? optionsFor(editing) : ingredientOptions}
             searchable
           />
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <TextField
+              label="Pack size"
+              inputMode="decimal"
+              placeholder="36"
+              value={form.packSize}
+              onChange={(e) => setForm({ ...form, packSize: e.target.value })}
+            />
+            <UnitField
+              label="Pack unit"
+              value={packUnit}
+              pricedIn={receivedAs?.unit}
+              ingredientId={receivedAs?.id}
+              onChange={(e) => setForm({ ...form, packUnit: e.target.value })}
+            />
+            <TextField
+              label="Pack name"
+              placeholder="case"
+              value={form.packName}
+              onChange={(e) => setForm({ ...form, packName: e.target.value })}
+            />
+          </div>
+          <p className="-mt-2 text-[13px] text-text-muted">
+            How much one case, bag or box holds. Purchasing rounds orders up to whole packs; leave
+            the size empty when the vendor sells it loose.
+          </p>
           <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
+            <ModalCancel onClick={() => setOpen(false)} />
             <Button variant="primary" onClick={submit} disabled={save.isPending}>
               {save.isPending ? 'Saving…' : 'Save'}
             </Button>

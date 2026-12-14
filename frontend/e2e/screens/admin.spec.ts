@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { test } from '../watch'
 import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -310,6 +311,7 @@ test.describe('Subscription', () => {
     await expect(
       page.getByText(/Trial|Starter plan|Professional plan|Enterprise plan/).first()
     ).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Current Plan' })).toBeVisible()
     const target = page.getByRole('button', { name: /Upgrade to Starter|Downgrade to Starter/ })
     if (await target.count()) {
       await target.click()

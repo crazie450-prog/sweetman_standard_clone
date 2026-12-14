@@ -1,0 +1,7 @@
+[Unit]
+Description=Nexus database and uploads backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nexus-backup

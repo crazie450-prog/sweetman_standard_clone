@@ -39,6 +39,17 @@ describe('recommendPurchases', () => {
     expect(beef.basis).toBe('usage')
   })
 
+  it('reads a movement recorded in another unit in the unit the stock is kept in now', () => {
+    const [beef] = recommendPurchases({
+      ...base,
+      ingredients: [{ id: 'beef', unit: 'g', onHand: 10000, reorderLevel: 5000, reorderQty: 0 }],
+      sales: [],
+      movements: [{ ingredientId: 'beef', quantity: -84, unit: 'kg', waste: false }],
+    })
+    expect(beef.useQty).toBe(84000)
+    expect(beef.dailyRate).toBe(3000)
+  })
+
   it('adds waste on top of whichever consumption it took', () => {
     const [beef] = recommendPurchases({
       ...base,
@@ -179,5 +190,43 @@ describe('recommendPurchases', () => {
     })
     expect(rows.map((r) => r.ingredientId)).toEqual(['salt', 'beef'])
     expect(rows[0].coverDays).toBe(0)
+  })
+
+  it('forecasts to the next delivery of the vendor instead of the general horizon', () => {
+    const at = (daysToCover?: number) =>
+      recommendPurchases({
+        ...base,
+        ingredients: [
+          { id: 'beef', unit: 'kg', onHand: 10, reorderLevel: 5, reorderQty: 0, daysToCover },
+        ],
+      })[0]
+    expect(at()).toMatchObject({ daysToCover: 7, forecast: 17.5, suggested: 13 })
+    expect(at(3)).toMatchObject({ daysToCover: 3, forecast: 7.5, suggested: 3 })
+  })
+
+  it('takes what is already on order off the suggestion, and leaves out what is fully covered', () => {
+    const withOrder = (onOrder: number) =>
+      recommendPurchases({
+        ...base,
+        ingredients: [
+          { id: 'beef', unit: 'kg', onHand: 10, reorderLevel: 5, reorderQty: 0, onOrder },
+        ],
+      })
+    expect(withOrder(4)[0]).toMatchObject({ onHand: 10, onOrder: 4, suggested: 9 })
+    expect(withOrder(12.5)).toEqual([])
+  })
+
+  it('rounds up to whole packs, the minimum order included', () => {
+    const packed = (packSize: number, reorderQty = 0) =>
+      recommendPurchases({
+        ...base,
+        ingredients: [
+          { id: 'beef', unit: 'kg', onHand: 10, reorderLevel: 5, reorderQty, packSize },
+        ],
+      })[0]
+    expect(packed(5)).toMatchObject({ packSize: 5, packs: 3, suggested: 15 })
+    expect(packed(12.5)).toMatchObject({ packs: 1, suggested: 12.5 })
+    expect(packed(5, 16)).toMatchObject({ packs: 4, suggested: 20 })
+    expect(packed(0)).toMatchObject({ packSize: null, packs: null, suggested: 13 })
   })
 })
