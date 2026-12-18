@@ -1,0 +1,65 @@
+Nexus extraction test: open set, 130 documents x 3 runs  (results: out/staging-2026-12-18)
+================================================================================================
+Line accuracy         85.61%   (95% interval 69.7-98.4)   bar: >= 98.0%, interval low end >= 98.0%
+Unflagged errors          0     bar: 0     (wrong or invented lines shown with no review flag)
+Failed/missing jobs      15     bar: 0
+Lines: 4980 expected, 4270 read exactly right, 684 missed, 8 wrong/invented (8 of them flagged)
+Lines offering a choice  27 of 27 flagged     bar: all     ("X or Y": the chef decides at import)
+Duplicate lines (a second line for an ingredient already matched; not scored): 22
+Lines a person must check: 14.0% of extracted lines   |   time per document: median 19.4 s, 95th percentile 80 s
+
+By document kind (accuracy / wrong / unflagged / missed / documents)
+  Word / text           78.94% /   5 /   0 / 684 /  72
+  Excel workbooks      100.00% /   0 /   0 /   0 /  24
+  handwritten cards    100.00% /   0 /   0 /   0 /   3
+  scans and photos     100.00% /   0 /   0 /   0 /   9
+  invoices              98.15% /   3 /   0 /   0 /  12
+  not the stated type  returned nothing in 27 of 27 jobs; 0 lines returned (0 unflagged)
+  invoice headers: number right in 36 of 36 jobs, date right in 36 of 36
+
+Long document n_saucier (reported separately): 96.5% of 840 printed amounts found, 0 wrong lines (0 unflagged)
+
+Documents with the most wrong or missed lines (all runs)
+  h_chard                            wrong/invented   0 (unflagged 0)   missed 399
+  h_vc_event                         wrong/invented   0 (unflagged 0)   missed 192
+  h_roe                              wrong/invented   0 (unflagged 0)   missed  42
+  h_kanpachi                         wrong/invented   0 (unflagged 0)   missed  27
+  h_leek                             wrong/invented   0 (unflagged 0)   missed  24
+  n_brisket                          wrong/invented   3 (unflagged 0)   missed   0
+  h1_template_invoice                wrong/invented   3 (unflagged 0)   missed   0
+  n_hash_cakes                       wrong/invented   2 (unflagged 0)   missed   0
+
+Failed or missing jobs
+  h_kanpachi run 1: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_kanpachi run 2: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_kanpachi run 3: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_leek run 1: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_leek run 2: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_leek run 3: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_roe run 1: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_roe run 2: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_roe run 3: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_vc_event run 1: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_vc_event run 2: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_vc_event run 3: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_chard run 1: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_chard run 2: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+  h_chard run 3: POST /api/documents -> HTTP 400: {"error":{"code":"FILE_TYPE_UNSUPPORTED","message":"Unsupported fil
+
+Every wrong, invented or missed line
+  h1_template_invoice#1 invented: 'Discount (5%)' amount=0 unit=None [flagged: printed below the subtotal, with the totals: check that it is a line of the invoice]
+  h1_template_invoice#2 invented: 'Discount (5%)' amount=0 unit=None [flagged: printed below the subtotal, with the totals: check that it is a line of the invoice]
+  h1_template_invoice#3 invented: 'Discount (5%)' amount=0 unit=None [flagged: printed below the subtotal, with the totals: check that it is a line of the invoice]
+  n_brisket#1 wrong_value: 'Juice of 1 orange' amount=None unit=None [flagged: the printed line shows a number but no amount was read]  key: 1 ea
+  n_brisket#2 wrong_value: 'Juice of 1 orange' amount=None unit=None [flagged: the printed line shows a number but no amount was read]  key: 1 ea
+  n_brisket#3 wrong_value: 'Juice of 1 orange' amount=None unit=None [flagged: the printed line shows a number but no amount was read]  key: 1 ea
+  n_hash_cakes#2 wrong_value: 'Butter' amount=240 unit=tsp [flagged: the unit is not on the printed line]  key: 99 tsp
+  n_hash_cakes#3 wrong_value: 'Butter' amount=240 unit=tsp [flagged: the unit is not on the printed line]  key: 99 tsp
+
+================================================================================================
+  [FAIL] accuracy >= 98.0%
+  [FAIL] 95% interval low end >= 98.0%
+  [pass] zero unflagged errors
+  [pass] every line that offers a choice is flagged
+  [FAIL] no failed or missing job
+RESULT: FAIL
